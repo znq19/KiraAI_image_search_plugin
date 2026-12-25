@@ -1,324 +1,240 @@
 # 以图搜图（image_search）
 
-> 一句话：给机器人发张图，帮你查「这是谁 / 出自哪部作品 / 谁画的 / 原图在哪」。
+> 一句话：给机器人发张图，帮你查「这是谁 / 出自哪部作品 / 谁画的 / 原图在哪 / 这是什么梗」。
 
 | 项目 | 内容 |
 |---|---|
 | 插件名 | 以图搜图 |
 | ID | `image_search` |
-| 版本 | 2.4.2 |
+| 版本 | 2.5.0 |
 | 作者 | znq19 |
-| 适用框架 | KiraAI `>=2.6.1`（已在 **v3.1.2** 实测通过） |
+| 适用框架 | KiraAI `>=2.6.1`（已在 **v3.5.2 / v3.5.3 / v3.5.4** 真实加载器实测通过） |
 
 ---
 
 ## 一、这个插件能干什么？
 
 机器人收到图片后，普通做法是「让 AI 自己看图猜」，很容易把角色名、作品名编错。
-这个插件改成了**真的去网上搜**：把图片发给多个以图搜图网站，拿回真实网页里写的标题、角色、画师、出处，再交给 AI 综合回答。
+本插件把图片发给多个识图/搜索服务，拿回**真实网页里的标题、角色、画师、作品、出处链接**，再交给主 LLM 或用户。
 
-支持的搜索引擎：
-
-| 引擎 | 擅长什么 | 要不要 Key | 默认 |
+| 引擎 | 擅长什么 | 要 Key | 默认 |
 |---|---|---|---|
-| **SauceNAO** | 二次元插画：Pixiv 出处、画师、角色、相似度 | 要（免费注册） | 开（没填 Key 会自动停用） |
-| **IQDB** | Danbooru / Gelbooru 等图库的精确匹配 | 不要 | 开 |
-| **trace.moe** | 动画截图：出自哪部番、第几集 | 不要 | 开（只用于「搜番」） |
+| **SauceNAO** | 二次元插画：Pixiv 出处、画师、角色、作品条目 | 要（免费注册） | 开（没填自动停用） |
+| **IQDB** | Danbooru / Gelbooru 等图库匹配 | 不要 | 开（只命令通道） |
+| **trace.moe** | 动画截图：出自哪部番、第几集 | 不要 | 开（搜番专用） |
 | **百度识图** | 中文互联网：表情包、梗图、抖音/微博/B站来源 | 不要 | 开 |
-| **DeepSeek 图搜 ★推荐** | 二创表情包 / 梗图：官方视觉 + 联网图搜并附引用 | 要（按量计费，用多少扣多少） | 开（没填 Key 自动停用） |
-| **Yandex 识图** | 俄语区索引，人物/角色补充 | 不要 | 开 |
-| **Gemini 谷歌AI搜索** | 让 Gemini 看图并用谷歌搜索验证 | 要（有免费额度） | 开（没填 Key 自动停用） |
-| **千问图搜图（不推荐）** | 阿里云百炼图搜图，效果接近网页端但**很慢** | 要（约 0.048 元/次） | 开（没填 Key 自动停用） |
-| **Google Lens（SerpApi）** | 通用图片、实物、网页来源 | 要（100次/月免费） | **关** |
+| **Yandex 识图** | 俄语区/外网索引，人物/角色补充 | 不要 | 开 |
+| **DeepSeek 智搜** | 旧 `deepseek_web_search`：模型自主联网图搜 + 成文 + 引用 | 要（只计 token） | 开（没填自动停用） |
+| **DeepSeek 图搜（Search API）★推荐** | 新 `/v1/tools/search` `image_to_image`：快速结构化来源（title/url/score/摘要） | 要（0.005 元/次成功且有结果） | 开（没填自动停用） |
+| **Gemini 谷歌AI搜索** | Gemini + Google Search grounding | 要（有免费额度） | 开（没填自动停用） |
+| **千问图搜图（不推荐）** | 阿里云百炼图搜图，慢且按次收费 | 要 | 开（没填自动停用） |
+| **Google Lens（SerpApi）** | 通用图片、实物、网页来源 | 要（100次/月免费） | 关 |
 
-> **怎么选**：二次元插画用 **SauceNAO + IQDB**；表情包/梗图用 **DeepSeek 图搜**（快、按量计费）；
-> 番剧截图用 **trace.moe**；中文互联网用 **百度**；Google Lens 按需。
-> **千问图搜不推荐**：0.048 元/次，且服务端常需 30–150 秒，容易超时。
+> 不填任何 Key 也能用：百度 / Yandex / IQDB / trace.moe 四个免 Key 引擎。
+> **命令直达（`/搜图`、`/搜番`）默认关闭**，需在 WebUI 打开；LLM 工具默认开启。
 
-> 简单说：**不填任何 Key 也能用**（百度 / Yandex / IQDB / trace.moe 四个免 Key 引擎会工作）；想要更准，就免费注册一个 SauceNAO Key，这是二次元识别的主力。
->
-> ⚠️ 注意：**两个斜杠命令（`/搜图`、`/搜番`）默认是关闭的**，需要到 WebUI 里手动打开；AI 自动搜图的工具默认开启，开箱即用。
+**DeepSeek 双引擎分工（互不替代）：**
+- `[DeepSeek 智搜]`：旧 `deepseek-flash + deepseek_web_search`，模型自主联网搜索后**写成结论**并带引用；服务端搜索免费，只算 token。
+- `[DeepSeek 图搜]`：新 Search API `POST /v1/tools/search`，只返回**真实网页来源列表**（`score / title / url / snippet / 摘要`），1 秒级；由主 LLM 或旧智搜成文。
+- **不做任何“无搜索解读”**；两者默认都开，可各自单独关闭。
 
 ---
 
 ## 二、两种用法
 
-### 用法 1：发命令，立刻出结果（不花 token）
+### 用法 1：命令直达（0 主 LLM token）
 
-> 默认关闭，请先在 WebUI → 插件 → 以图搜图 → 「命令直达」里打开「启用搜图命令」/「启用搜番命令」。
-
-在群里/私聊里发：
+先在 WebUI → 插件 → 以图搜图 → 「命令直达」里打开「启用搜图命令」。
 
 ```
-/搜图
+/搜图          # 全部引擎（先发快引擎结果，慢引擎稍后补发，不丢引擎）
+/搜番          # 只跑 trace.moe（动画截图）
 ```
-（图片和命令一起发，或者**回复**一条带图的消息）
 
-也可以直接把命令和图放一条消息里发。机器人会直接把搜索结果发出来，**完全不调用大语言模型 = 0 token、不花钱、不受模型影响**。
+命令后可直接带图，或回复一条带图消息。命令处理在后台执行，不占用 KiraAI 消息处理管线；支持 `allowed_users` 白名单。
 
-其他命令：
+### 用法 2：LLM 工具（自动）
 
-| 命令 | 作用 |
-|---|---|
-| `/搜图`、`/识别图片` | 用全部引擎搜这张图 |
-| `/搜番` | 只查动画截图出自哪部番、第几集 |
+插件注册两个工具：
+- `search_image`：用户问「这是谁 / 什么角色 / 原图 / 画师 / 出处 / 来源」时必须调用（工具描述与提示词会要求）。
+- `search_anime`：动画截图问出处/第几集时调用（trace.moe）。
 
-命令词可以在配置里改，也能加白名单限制谁能用。
-
-### 用法 2：让 AI 自己决定要不要搜（自动）
-
-插件注册了两个工具给 AI：
-
-- `search_image`：用户问「这是谁 / 什么角色 / 哪部番 / 原图 / 画师 / 出处 / 来源」时，AI 会自动调用它。
-- `search_anime`：用户问「这截图哪部番第几集」时调用。
-
-你什么都不用做，正常聊天就行。插件还会在系统提示里加一句提醒，让 AI 别只凭「图片描述」瞎猜角色名。
-
-> 工具通道为了快，默认**不跑千问**（千问慢且按次收费）。想让工具通道也跑千问，把「LLM 工具通道也跑千问图搜图」打开即可，但会变慢、会花钱。
+支持 QQ 图片与 **Sticker（动画表情/表情包）**；工具结果由主 LLM 阅读并回答。
+工具通道总预算默认 45 秒（会按框架 `tool_call_timeout - 5` 自动收紧）；超时按引擎逐个中止并返回已有结果，不会卡死。
 
 ---
 
-## 三、安装（三步）
+## 三、安装
 
-1. 把整个 `image_search` 文件夹放到 KiraAI 的 `data/plugins/` 目录下：
-
-```
-KiraAI/
-└── data/
-    └── plugins/
-        └── image_search/
-            ├── main.py
-            ├── manifest.json
-            ├── schema.json
-            ├── requirements.txt
-            └── README.md   ← 本文件
-```
-
-2. 重启 KiraAI（或到 WebUI → 插件管理里点「重载」）。
-   依赖 `httpx`、`Pillow` 会自动装；`Pillow` 是可选的，只影响千问的图片压缩，没装也能跑。
-
-3. 打开 **WebUI → 插件 → 以图搜图**，按下面配一下。
-
-> ⚠️ 改了 `manifest.json` / `schema.json` 需要**重启框架**才生效；只改 `main.py` 可以手动重载。
+1. 把插件文件夹放到 `KiraAI/data/plugins/image_search/`（包含 `main.py`、`manifest.json`、`schema.json`、`requirements.txt`、`README.md`）。
+2. 重启 KiraAI 或在 WebUI 重载插件；依赖 `httpx`、`Pillow`（框架已带）。
+3. 打开 **WebUI → 插件 → 以图搜图** 配置。
 
 ---
 
-## 四、第一次配置：最少只要做两件事
-
-### 第 1 件事：填 Key（可选，但强烈建议）
-
-| 想用的功能 | 去哪拿 Key | 填到哪 |
-|---|---|---|
-| 二次元识别（最推荐） | <https://saucenao.com> 免费注册 → API 页 | 「二次元专用引擎 → SauceNAO API Key」 |
-| 谷歌 AI 看图 | <https://aistudio.google.com> 免费创建 | 「Gemini → Gemini API Key」 |
-| 千问图搜图 | <https://bailian.console.aliyun.com> 创建 | 「千问 → 百炼 API Key」 |
-| DeepSeek 图搜（表情包/梗图推荐） | <https://platform.deepseek.com> 创建 | 「DeepSeek → DeepSeek API Key」 |
-| Google Lens | <https://serpapi.com> 注册 | 「Google Lens → SerpApi Key」 |
-
-**留空 = 该引擎自动停用**，不会报错，其他引擎照常工作。Key 是敏感字段，WebUI 里不会明文显示。
-
-### 第 2 件事：如果你在国内开了系统代理
-
-把「网络与代理 → 国内引擎直连」保持**开启**（默认就是开的）。千问、百度这些国内服务如果被迫绕道海外代理，会又慢又容易断线，这是千问超时最常见的原因。
-
-需要给海外引擎单独指定代理时，填「海外引擎代理」，例如 `http://127.0.0.1:7890`；留空则读系统环境变量。
-
----
-
-## 五、配置项大白话说明
+## 四、配置要点
 
 ### 基础
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| 启用插件 | 开 | 总开关 |
-| 每个引擎返回条数 | 5 | 越多越准，但越占 token |
-| 单引擎超时（秒） | 20 | 单个搜索引擎卡住多久算失败（千问另有自己的时限） |
-| 结果缓存天数 | 0 | 同一张图在几天内直接返回上次结果，**0 请求 0 token**；填 7 = 缓存一周 |
-| 启用相似度阈值 | 开 | 低于阈值的结果不显示，避免噪声 |
-| 相似度阈值（%） | 40 | 低于 40% 的匹配会被丢掉 |
+| `max_results` | 5 | 每个引擎返回/展示条数 |
+| `timeout` | 20 | 单个引擎 HTTP 超时（秒） |
+| `tool_search_budget` | 45 | 工具通道总预算（含取图与所有引擎，自动钳到框架超时内） |
+| `fast_engines_first` | **关** | 默认所有引擎都跑、不丢来源；开启后工具通道在强命中时跳过 Yandex/千问/IQDB 等慢引擎 |
+| `cache_days` | **0** | 默认不缓存（不读不写不算 md5）；填 >0 才开启安全正缓存（见下） |
+| `enable_min_sim` / `min_similarity` | 开 / 40 | 只作用于 SauceNAO/IQDB/trace.moe 的相似度阈值；不影响 Search API 原始 score |
 
-### DeepSeek 图搜（官方 API）
-
-| 配置 | 默认 | 说明 |
-|---|---|---|
-| 启用 DeepSeek 图搜 | 开 | 官方 `deepseek-flash` 视觉 + `deepseek_web_search` 服务端图搜，回答带引用 |
-| 计费方式 | — | **token 费 + 图搜次数费**：图搜 $0.75/千次（约 0.005 元/次），token 另计；无包月、无最低消费；单次识别约 0.01–0.03 元（低峰） |
-| DeepSeek API Key | 空 | 在 platform.deepseek.com 创建；留空自动停用 |
-| 模型 ID | `deepseek-flash` | 官方填 `deepseek-flash`；第三方端点填对方的模型 ID（如 opencode 的 `deepseek-v4.1-flash`）；旧名 `deepseek-v4-flash-vision-exp` 仍可用 |
-| API Base URL | `https://api.deepseek.com` | 支持多种填法：`https://api.deepseek.com`、`https://xxx/v1`、`https://xxx/v1/chat/completions` 都行（带不带尾斜杠也可），插件自动补全且不会重复拼接 |
-| 额外请求头（JSON） | `{}` | 可选，如 `{"x-opencode-session":"ses_xxx"}`；可覆盖默认 Authorization |
-| 额外请求体（JSON） | `{}` | 可选，合并进请求体；同名键会覆盖插件默认值 |
-| DeepSeek 图搜时限（秒） | 60 | 含联网图搜耗时；工具通道自动钳到 50 秒 |
-| LLM 工具通道也跑 DeepSeek | **开** | 填了 Key 才生效；工具通道也会图搜（每次产生 token + 图搜费） |
-| 必须联网图搜才采纳 | **关** | 默认保留识图结果并标注「未使用在线搜图，可能不准确，仅供参考」；开启后未触发图搜会直接丢弃（会浪费已花的 token） |
-
-> **费用**：图搜按次收费（$0.75/千次 ≈ 0.005 元/次），不是只按 token；加上 token 后单次约 0.01–0.03 元（低峰）。
->
-> 它最擅长处理 **二创 Q 版表情包 / 梗图**：这类图 SauceNAO/IQDB 往往查不到、百度/Yandex 只能定位作品，DeepSeek 会把梗文本一起检索，能定位到具体角色（实测《少女前线》MDR、《巧克甜恋》御园莓华都命中）。
-
-### 二次元专用
+### DeepSeek 智搜（旧 web_search）
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| 启用 SauceNAO / IQDB / trace.moe | 都开 | 见上文表格 |
-| 合并同作品的多个章节版本 | **开** | SauceNAO 常对同一作品返回多条章节（Ch.1 / 1-2 / 1-3…）；开启后聚合成一条，保留章节最全的，标注「同作品另有 N 个章节版本」 |
-| LLM 工具通道也跑 IQDB | **关** | IQDB 首次常 45–130 秒，默认只在命令通道跑；开启后工具通道也会等它 |
-| 搜图也跑 trace.moe | **关** | trace.moe 只对番剧截图有效，普通搜图默认不带它 |
+| `enable_deepseek` | 开 | 旧 `deepseek-flash + deepseek_web_search` 成文通道 |
+| `deepseek_key` | 空 | platform.deepseek.com 创建 |
+| `deepseek_model` | `deepseek-flash` | 官方填 `deepseek-flash` |
+| `deepseek_base_url` | `https://api.deepseek.com` | 兼容第三方 OpenAI 端点（`/v1`、完整 `/chat/completions` 均可） |
+| `deepseek_extra_headers` / `deepseek_extra_body` | `{}` | 第三方端点额外参数 |
+| `deepseek_timeout` | 60 | 工具通道自动钳到 50 秒 |
+| `deepseek_in_tool` | 开 | 工具通道也跑旧智搜 |
+| `deepseek_require_search` | 关 | 仅旧智搜：未触发服务端图搜时是否丢弃；默认保留并标注「未使用在线搜图，仅供参考」 |
 
-### 千问图搜图（不推荐：慢且按次收费）
-
-| 配置 | 默认 | 说明 |
-|---|---|---|
-| 启用千问图搜图 | 开 | 没填 Key 时实际不跑；**默认建议关掉**，除非确实需要 |
-| 启用图搜图工具 | 开 | ⚠️ 按次收费约 0.048 元/次 |
-| 追加联网搜索核实 | **关** | 开了更准，但更慢更贵 |
-| LLM 工具通道也跑千问 | **关** | 开了工具通道会变慢且每次收费；命令通道不受影响 |
-| 千问图搜图时限（秒） | 180 | 命令通道补发用；工具通道自动压到 50 秒 |
-| 千问模型 | `qwen3.7-plus` | 官方图搜图推荐模型；旧型号不支持时自动回退 |
-| 地域 | `beijing` | 国内直连选北京，海外选新加坡 |
-
-### 命令直达 & LLM 工具
+### DeepSeek 图搜（Search API）
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| 启用搜图命令 | **关** | `/搜图` 这类命令是否生效（默认关，需手动打开） |
-| 搜图命令词 | `/搜图`、`/识别图片` | 可以自己加 |
-| 启用搜番命令 | **关** | `/搜番` 是否生效（默认关，需手动打开） |
-| 命令白名单 | 空 | 空 = 所有人可用；填了就只有列表里的用户 ID 能用（各平台通用） |
-| 合并转发形式回复 | 开 | 仅 QQ 系（NapCat/OneBot）生效；其他平台自动发普通消息，失败也会降级 |
-| 合并转发等待秒数 | 60 | 等待 NapCat 回包的最长时间（0=框架默认 10 秒）。转发要先打包上传内容，框架默认 10s 常不够；给足时间可显著减少超时降级导致的重复发送 |
-| 回复带缩略图 | **关** | ⚠️ 开了可能搜出不宜内容，酌情开启 |
-| 启用搜图工具 / 搜番工具 | 都开 | 关掉后 AI 就不会自动搜图了 |
+| `deepseek_search_enabled` | 开 | 启用新 Search API `image_to_image` |
+| `deepseek_search_base_url` | `https://api.deepseek.com` | 独立 Base URL，自动补 `/v1/tools/search` |
+| `deepseek_search_top_n` | **5** | 展示给主 LLM 的条数（1–10）；实际请求 `count = max(10, top_n*2)`（同价多取候选；`count` 不影响计费） |
+| `deepseek_search_timeout` | 20 | 总预算（含 1 次 408/429/5xx 重试） |
+| `deepseek_search_in_tool` | 开 | 工具通道也跑 |
 
-### Google Lens
+- 请求：`POST /v1/tools/search`，`type=image_to_image`，`image.base64`（纯 Base64），`need_content=false`（不返回网页正文，仍保留 `snippet` 与 600–800 字 `summary`）。
+- 输出：`[DeepSeek 图搜] N条（score 0-3）:`，**全部列出 top_n 条**，不按分数分类、不写“置信/强相关/优质”等判断；原始 `score` 供参考。
+- 计费（官方 2026-12 页面）：**Search API（文本与图片搜索）每 1,000 次成功请求 5 元 = 0.005 元/次**；只有 HTTP 200 且 `results` 非空才计费；失败、无结果、超时不计费；QPS 100。**旧服务端搜索自 2026-11-18 起免费，只算 token**。
 
-| 配置 | 默认 | 说明 |
-|---|---|---|
-| 启用 Google Lens | **关** | 需要 SerpApi Key，100 次/月免费 |
+### 百度识图
 
-### 配置总览（42 项全表，按分组）
+- `same` 卡片：显示 `来源: 「标题」 — website URL` + `摘要`。
+- `simipic` 卡片：百度 API 本身不返回标题/摘要；`baidu_fetch_titles`（默认开）会并发抓 `fromUrl` 页面 `<title>`（3 秒超时、最多 5 条、过滤通用错误页），有标题显示 `「页面标题」 — URL`，抓不到只显示 URL。
+- 不再只显示域名，不再输出重复的“域名 + URL”组合。
 
-| 分组 | 配置项 | 默认值 |
-|---|---|---|
-| 基础 | 启用插件 / 启用相似度阈值 / 每个引擎返回条数 / 单引擎超时 / 结果缓存天数 / 相似度阈值 | 开 / 开 / 5 / 20秒 / 0天 / 40% |
-| 网络与代理 | 海外引擎代理 / 国内引擎直连 | 空 / 开 |
-| Gemini 谷歌AI搜索 | 启用 Gemini 谷歌AI搜索 / Gemini API Key / Gemini 模型 | 开 / 空 / `gemini-3.5-flash` |
-| 百度识图 | 启用百度识图 | 开 |
-| Yandex 识图 | 启用 Yandex 识图 | 开 |
-| DeepSeek 图搜 ★ | 启用 / Key / 模型 ID / Base URL / 额外头 / 额外体 / 时限 / 工具通道跑 / 必须图搜 | 开 / 空 / `deepseek-flash` / `https://api.deepseek.com` / `{}` / `{}` / 60秒 / **开** / **关** |
-| 千问图搜图（不推荐） | 启用 / Key / 地域 / 模型 / 图搜图工具 / 联网核实 / 工具通道跑千问 / 时限 | 开 / 空 / `beijing` / `qwen3.7-plus` / 开 / **关** / **关** / 180秒 |
-| Google Lens | 启用 / SerpApi Key | **关** / 空 |
-| 二次元专用 | 启用 SauceNAO / SauceNAO API Key / 合并同作品章节 / 启用 IQDB / LLM 工具通道也跑 IQDB / 启用 trace.moe / 搜图也跑 trace.moe | 开 / 空 / **开** / 开 / **关** / 开 / **关** |
-| 命令直达 | 启用搜图命令 / 搜图命令词 / 启用搜番命令 / 搜番命令词 / 回复带最佳匹配缩略图 / 合并转发形式回复 / 命令白名单 | **关** / `/搜图`,`/识别图片` / **关** / `/搜番` / **关** / 开 / 空 |
-| LLM 工具 | 启用搜图工具 search_image / 启用搜番工具 search_anime | 开 / 开 |
+### SauceNAO
 
-> 表里加粗的「关」= 默认关闭；其余引擎开关默认开，但**没填对应 Key 时实际不运行**（日志会标注"缺key,已停用"）。
+- 结果按 `similarity` 降序排序后再取 `max_results`；`saucenao_merge_versions` 聚合同作品版本。
+- **无 `ext_urls` 的条目照常展示**（标题/画师/作品/章节等有效信息），只是不写“无外链”；有 `ext_urls` 的条目附 URL（最多 3 个，` | ` 分隔）。
+- `data.source` 以 `条目:` 展示，仅当不重复包含在标题里时追加。
+- 无“中置信/低置信”文案。
+
+### 其它
+
+- **千问图搜图**：`qwen_timeout` 默认 180，命令通道慢引擎补发；工具通道默认不跑（`enable_qwen_in_tool` 可开）。
+- **Google Lens**：`enable_serpapi` 默认关。
+- **命令转发**：`send_forward` 默认开（仅 QQ 系）、`forward_timeout` 默认 60 秒、`forward_timeout_fallback` 默认开：转发超时（可能已送达）不再换 action/fmt 重试，默认发一次纯文本兜底；关闭后超时不再补发。
+- **配置项总数**：58 项（schema 自动生成）。
 
 ---
 
-## 六、常见问题
+## 五、输出格式（给主 LLM 的 `search_image` 结果）
 
-**Q：装好后什么都没发生？**
-A：确认四件事 —— ① 插件在 WebUI 里是「启用 / ready」；② **「启用搜图命令」已经手动打开**（默认是关的）；③ 发的是 `/搜图`（或你在配置里改过的命令词），并且**带了图或回复了带图消息**；④ 看日志里有没有 `[image_search] ready, engines=[...]`。
-
-**Q：提示"没有配置任何搜索引擎"？**
-A：所有引擎都被关了，或者开了的引擎都缺 Key。至少留一个免 Key 引擎（百度/Yandex/IQDB），或填一个 SauceNAO Key。
-
-**Q：搜得很慢，甚至 AI 说工具超时？**
-A：最常见是 **IQDB 首次请求特别慢**（服务端反爬，实测可能 30 秒以上）。可以：
-- 把「结果缓存天数」改成 7，重复图直接秒回；
-- 或把「启用 IQDB」关掉；
-- 工具通道默认已经**不跑 IQDB**（「LLM 工具通道也跑 IQDB」默认关），命令通道才会等它；
-- 或让管理员把 `bot_config.agent.tool_call_timeout` 调大。
-
-**Q：Yandex 结果是俄语/英文，看不懂？**
-A：插件故意不翻译（省时间省 token），交给 AI 自己翻译理解，回答时会用中文。
-
-**Q：千问一直补发"超时或失败"？**
-A：检查「国内引擎直连」是否开着、百炼 Key 是否正确、地域是否选对。千问图搜图本身服务端就要十几秒到一两分钟，属正常波动。
-
-**Q：会不会很费 token？**
-A：用 `/搜图` 命令 = **0 token**（不进大模型）。AI 自动调用工具时，只有工具结果会进上下文，插件还会按「每个引擎返回条数」截断。工具描述和提示词是固定文字，能被 KiraAI 的 prompt 缓存复用，几乎不额外花钱。
-
-**Q：能接第三方 OpenAI 兼容端点吗（比如 opencode zen）？**
-A：可以。「API Base URL」直接粘贴对方地址即可（`.../v1` 或完整的 `.../v1/chat/completions` 都识别），「模型 ID」填对方的（如 opencode 的 `deepseek-v4.1-flash`），在「额外请求头（JSON）」里加第三方要求的头（如 `{"x-opencode-session":"ses_xxx"}`），必要时用「额外请求体（JSON）」加特殊参数。注意第三方端点未必实现 DeepSeek 官方的 `deepseek_web_search` 服务端图搜——实测 opencode 只支持普通 function calling，不会触发图搜；这种情况保持「必须联网图搜才采纳」关闭，结果会标注「未使用在线搜图」。
-
-**Q：升级插件后旧配置会丢吗？**
-A：不会。启动时会安全补全新版本新增的配置项（**只补缺失键，不覆盖你已保存的值**），日志会打印补了哪几项；已有配置、Key、开关都原样保留。
-
-**Q：DeepSeek 会不会只靠识图瞎猜？**
-A：默认**不丢弃**（钱已经花了）：没触发图搜时保留识图结果，并在 DeepSeek 那段下面单独一行标注「未使用在线搜图，可能不准确，仅供参考」。如果你宁可不要这种结果，把「必须联网图搜才采纳」打开，服务端没真正触发 `image_search` 时会直接丢弃。
-
-**Q：DeepSeek 会返回它搜到的图片来源吗？**
-A：会。插件从响应的 `server_tool_calls[].calls[].sources` 里提取完整来源（`title` / `url` / `site_name` / `image_url` / `snippet`），合并 `annotations` 去重。网页来源进「备查链接」，图片直链（`image_url`）也会进用户结果的来源列表。日志会打印 `sources=N, images=M, image_search=K, verified=True/False`。
-
-**Q：DeepSeek 图搜怎么收费？**
-A：**不是只按 token**。计费 = token 费 + 图搜次数费（$0.75/千次 ≈ 0.005 元/次）；单次识别约 0.01–0.03 元（低峰）。命令通道和工具通道默认都会跑（填 Key 后）；不想让聊天自动搜图，把「LLM 工具通道也跑 DeepSeek」关掉即可。没填 Key 时完全不调用。
-
-**Q：开了 Google Lens 但报图床上传失败？**
-A：目前图床上传会走海外代理，部分代理会返回 412。可以先把「海外引擎代理」留空试试，或暂时关掉 Google Lens（它默认就是关的）。
+- 头部：`以图搜图结果（真实网页；score 0-3 为搜索相关性分数；以下仅为线索，请结合多引擎与来源判断）：`
+- `[DeepSeek 智搜]`：模型成文（≤420 字）+ 最多 1 条不与图搜重复的来源；未触发搜索时提示。
+- `[DeepSeek 图搜]`：`N条（score 0-3）` 全列 top_n；前 2 条附摘要；URL 去 `utm_*` 跟踪参数。
+- `[百度识图]`、`[Yandex]`、`[Gemini谷歌AI搜索]`、`[千问图搜图]`、`[Google Lens]`、`[trace.moe]`、`[SauceNAO]`、`[IQDB]`：全部带真实 URL 内联。
+- 尾部：`以上仅为搜索线索，请结合来源内容与多引擎交叉判断；不确定就直说，不要编造。`
+- 不出现 `x置信 / 无外链 / 没有强相关结果 / 优质` 等措辞；不把引擎状态行塞给主 LLM（仍写日志）。
 
 ---
 
-## 七、给开发者的补充说明
+## 六、缓存与性能
 
-- 插件遵循 KiraAI 插件规范：`main.py` / `manifest.json` / `schema.json` / `requirements.txt`；配置面板由 `schema.json` 自动生成。
-- 用到的框架能力：`@on.im_message(Priority.HIGH)`（命令直达）、`@on.llm_request()`（注入固定工具提示）、`@register.tool`（两个工具）、`ctx.message_processor.send_message_chain`、`ctx.get_plugin_data_dir()`（缓存落盘）。
-- **全平台通用**：搜索、工具、命令、普通消息都不依赖特定适配器；只有「合并转发」是 QQ 系（NapCat/OneBot）专有能力，通过能力探测启用，其他平台（Telegram / Discord / Webchat / Bilibili / QQ 官方等）自动走普通消息。普通消息超过 1800 字符会按行分段，兼容 Discord 2000 字限制。
-- 9 个引擎通过 `asyncio.gather` 并行发起；框架工具超时取消时会取消并回收未完成任务。
-- 结果缓存以图片 md5 为键，空结果不写缓存。
-- 已在 **KiraAI v3.1.2** 用真实加载器验证：manifest 校验、schema 默认值、import、实例化、工具/钩子注册、`initialize`/`terminate` 全通过；连续 6 轮请求的静态 system prompt 逐字节一致，不破坏 prompt 缓存。
+- **默认 `cache_days=0`**：不读/不写缓存文件、不使用缓存、不做负缓存（宁可多付一次搜索，也不缓存可能错误的结果）。
+- 手动开启 `cache_days>0` 时：
+  - 只缓存“本轮实际尝试的引擎全部成功、无异常”的完整结果；部分失败不写；
+  - 缓存键 = md5 + 引擎集合/通道 + 配置指纹（版本、引擎开关、模型、条数、阈值等）；改配置自动失效；
+  - 条目严格校验（版本/ts/结构），坏条目/旧版缓存忽略；
+  - `asyncio.to_thread` + 临时文件 + `os.replace` 原子写；
+  - URL 图有 10 分钟 URL→md5 LRU，命中缓存时 0 下载。
+- **取图**：统一单次取图（URL 直连一次/回退 `to_path`），本地算 md5；修复旧版开缓存时 URL 双下载；大小上限 32 MiB；魔数校验 JPEG/PNG/GIF/WebP/BMP。
+- **压缩**：只在需缩放/>2MB/格式不支持时重编码（JPEG q88，1024 长边），小图保持原样不放大；三个视觉引擎共享一次变体，`asyncio.to_thread` 不阻塞事件循环。
+- **并发**：所有引擎并行；每引擎 `wait_for` 硬超时 + 工具全局 deadline；命令后台任务受信号量限制（4 并发）、done callback 自清理、`terminate` 取消回收。
+- **安全**：`file_path` 只允许 KiraAI data 目录内、必须是真实图片且 ≤32 MiB；自定义 `--data` 目录会正确映射；防止任意本地文件外传。
 
 ---
 
-## 八、致谢 / 引擎来源
+## 七、常见问题
 
-搜索能力由以下公开服务提供：SauceNAO、IQDB、trace.moe、百度识图、Yandex Images、Google Gemini、阿里云百炼（千问）、DeepSeek（视觉 + 图搜）、SerpApi（Google Lens）、litterbox 图床。
-各服务的使用条款、免费额度与收费规则以其官网为准；本插件只是调用方，不托管任何图片内容。
+**Q：为什么 SauceNAO 有的条目没有链接？**
+A：SauceNAO 的 H-Misc（nhentai/E-Hentai）等索引不返回 `ext_urls`；条目仍保留（含标题/画师/作品名），所以照常展示，只是不写“无外链”。有 `ext_urls` 的 MangaDex/Pixiv/FAKKU/Madokami 等会给链接。
+
+**Q：百度相似图为什么没有标题？**
+A：百度 `simipic` 接口本身只返回 `fromUrl/thumbUrl/objUrl`，没有标题或摘要；开启 `baidu_fetch_titles` 会抓来源页 `<title>`，抓不到只显示 URL。百度返回 `same` 卡片时直接用其标题+摘要。
+
+**Q：DeepSeek 图搜和智搜选哪个？**
+A：默认两个都开：智搜负责搜索后成文（旧 web_search，搜索免费只算 token），图搜负责更快/更多的结构化来源（Search API，0.005 元/次成功且有结果）。互不替代。图3那种没有公开索引的漫画页两者都可能找不到；此时会如实说不确定，不硬编。
+
+**Q：会不会缓存错误结果？**
+A：默认不缓存；开启后也不缓存部分失败/异常结果，不做负缓存；配置变化自动失效；坏缓存自动忽略。
+
+**Q：为什么命令结果分两条消息？**
+A：`/搜图` 先发快引擎结果，慢引擎（Yandex/千问/IQDB）在后台补发；不会丢引擎、不阻塞其它消息。设置 `fast_engines_first` 可让工具通道在强命中时跳过慢引擎（默认关）。
+
+**Q：转发超时会重复发吗？**
+A：超时视为“可能已送达”，不再换 action/fmt 重试（旧版最多 4 次 + 降级文本）；默认发一次纯文本兜底以避免吞消息。把 `forward_timeout_fallback` 关掉可彻底避免超时重发。
+
+**Q：怎么设置第三方 DeepSeek 兼容端点？**
+A：旧智搜用 `deepseek_base_url`（支持 `.../v1` 或完整 `/chat/completions`）+ `deepseek_model` + 额外头/体。第三方通常不支持新 Search API，请关闭 `deepseek_search_enabled` 或单独配置 `deepseek_search_base_url`。
+
+---
+
+## 八、给开发者的补充说明
+
+- 框架能力：`@on.im_message(Priority.HIGH)`（命令直达，后台化）、`@on.llm_request()`（仅在实际存在对应工具时注入静态提示，`tools` Prompt 设 `persist=False`）、`@register.tool`（`search_image` / `search_anime`）、`ctx.send_message_chain`（老核心回退 `ctx.message_processor.send_message_chain`）、`ctx.get_plugin_data_dir()`。
+- 支持 KiraAI v3.5.2 / v3.5.3 / v3.5.4 真实 `PluginManager` 加载与重载；manifest `core_version: >=2.6.1`。
+- 测试：`KIRA_FW=/path/to/KiraAI python3 tests/test_forward_timeout.py`、`KIRA_FW=/path/to/KiraAI python3 tests/test_v250_audit.py`（离线回归：schema、格式、SauceNAO 排序、Search API 请求、Sticker、路径安全、缓存、命令后台、inject、压缩）。
+- 真实 API 实测（2026-12-26）：DeepSeek Search API `image_to_image`、旧 DeepSeek 智搜、SauceNAO（含无 ext_urls 行为）、百度（simipic 标题抓取）、Yandex 均通过；图2《异环》安魂曲表情包命中，图3 无可靠出处并如实返回线索。
 
 ---
 
 ## 九、更新日志
 
 <details>
+<summary>v2.5.0（2026-12-26）</summary>
+
+- 新增 **DeepSeek 图搜（Search API）**：`POST /v1/tools/search` `image_to_image`，1s 级结构化来源（score/title/url/snippet/摘要），`deepseek_search_top_n` 默认 5，`need_content=false`，独立 Base URL、超时、工具通道开关；408/429/5xx 重试 1 次。
+- 命名：旧 `deepseek_web_search` 输出块改为 `[DeepSeek 智搜]`，新 Search API 为 `[DeepSeek 图搜]`；不做无搜索解读。
+- 输出格式重构：去掉 `x置信/无外链/没有强相关结果/优质` 等措辞，只保留原始分数/百分比 + “仅为线索”；去掉 LLM 输出里的引擎状态行；URL 全内联并去 `utm_*`；SauceNAO 的 `source` 以 `条目:` 仅在不重复时展示。
+- SauceNAO：按 similarity 降序排序后再截取（修复高相似带链接结果被截掉的 bug）；无 `ext_urls` 条目保留，不再写“无外链”；URL 最多 3 个。
+- 百度识图：相似图输出完整 URL；新增 `baidu_fetch_titles`（默认开）best-effort 抓页面标题；`same` 保留标题+摘要。
+- 性能：命令通道后台化（不占 `ON_IM_MESSAGE` 信号量）+ 两阶段补发（快/慢，不丢引擎）；工具全局 deadline + 每引擎 `wait_for`；单次取图（修复 URL 双下载）；压缩只缩不放、一次共享、to_thread。
+- 缓存：`cache_days=0` 默认不读不写；去掉负缓存；开启后只缓存全成功结果 + 配置指纹 + 版本 + 原子写 + 坏条目容错 + URL→md5 LRU。
+- 安全：`file_path` 限制在 data 目录、校验图片魔数/大小；自定义 `--data` 路径修正。
+- 兼容：Sticker/Image 支持；`ctx.send_message_chain` 优先，老核心回退；`inject` 按工具存在性注入且 `tools` Prompt `persist=False` 防重复；命令事件立即 discard/stop。
+- 转发：超时不再换 action/fmt 重试；`forward_timeout_fallback` 默认开（纯文本兜底）。
+- 测试：重写 `tests/test_forward_timeout.py`，新增 `tests/test_v250_audit.py`；在 KiraAI v3.5.2/3.5.3/3.5.4 真实加载器通过。
+
+</details>
+
+<details>
 <summary>v2.4.2（2026-11-23）</summary>
 
-**修复：合并转发超时会让同一份结果发两遍**
-
-- 框架 `send_action` 默认只等 **10 秒** 回包，而合并转发要先打包上传节点内容，经常超时。
-  超时后 NapCat **不会撤销**已受理的请求——卡片照样投递，只是回包迟到；旧逻辑把「超时」当「失败」，
-  接着换 action 重试并降级直发，于是群里出现两张卡片 + 一份纯文本。
-- 新增配置项 **`forward_timeout`（默认 60 秒，0=框架默认）**，给转发留足打包时间；
-  老核心 `send_action` 无 `timeout` 形参时自动退回。
-- 新增 `tests/test_forward_timeout.py`（正常/超时/连接断开/超时可配置/老核心五组断言）。
-
+- 合并转发新增 `forward_timeout`（默认 60 秒，0=框架默认），兼容老核心 `send_action` 无 timeout。
 </details>
 
 <details>
 <summary>v2.4.1（2026-11-14）</summary>
 
-- 两个 LLM 工具描述更新：`search_image` 的引擎列表补全为 9 个（含 DeepSeek/百度等）并压缩到 208 字符；`search_anime` 补充「第几秒」。
-- DeepSeek 默认提示词通用化：从「角色是谁/哪部作品」改为「这张图里是什么」，角色/人物仍给名字与出处，物品/场景/梗图说明是什么、来自哪里。
-- SauceNAO 同作品聚合（可关）：同一画师+作品的多个章节版本合并为一条，保留章节最全的，标注「同作品另有 N 个章节版本」；`source` 条目信息（章节范围 + 汉化组），例如 `Ch. 1-5 [Chinese] [丧尸汉化]`；SauceNAO 本身不返回单页页码。
-- 引擎字段补全：trace.moe 增加精确时间点（`from`→`mm:ss`）、中文名（`title.chinese`，与原名相同时不重复显示）、AniList 链接；SauceNAO 增加 `artist` 兜底、`part` 章节、多条 `ext_urls`；百度增加 `abstract` 摘要；SerpApi 增加 `thumbnail` 缩略图兜底；DeepSeek 来源标题拼上 `site_name`。
-
+- 工具描述更新；DeepSeek 提示词通用化；SauceNAO 同作品聚合；引擎字段补全（trace.moe 时间点/中文名、SauceNAO 章节、百度摘要等）。
 </details>
 
 <details>
 <summary>v2.4.0（2026-11-14）</summary>
 
-**首个按 KiraAI v3.1.2 完整审计的版本。**
-
-- 按 KiraAI v3.1.2（`8901374`）完整审计：真实加载器、manifest/schema、工具与钩子注册、Prompt 缓存不变量、并发/取消/缓存、命令端到端、多平台、边界。
-- **新增第 9 个引擎：DeepSeek 官方图搜**（`deepseek-flash` + `deepseek_web_search`），从 `server_tool_calls` 解析完整来源（`title` / `url` / `site_name` / `snippet` / `image_url`），图片直链也进入来源列表。
-- 新增「必须联网图搜才采纳」（默认关）：未触发图搜时保留结果，单独一行标注「未使用在线搜图，可能不准确，仅供参考」。
-- 新增模型 ID / API Base URL / 额外请求头 / 额外请求体，兼容第三方 OpenAI 端点；Base URL 支持 host、`/v1`、完整 `/chat/completions` 多种填法（带不带尾斜杠均可），自动补全且不重复拼接。
-- 新增 IQDB 工具通道开关（默认关）：IQDB 反爬延迟 45–130s，只在命令通道跑。
-- 配置组重排：DeepSeek 推荐置前 → 二次元 → 百度 → Yandex → Gemini → 千问（不推荐，折叠）→ Google Lens（折叠）。
-- 缓存修复：缓存键按通道命名空间（`noqwen` / `nodeepseek` / `noiqdb`）、关闭缓存时不计算 md5、命中时剔除内部 `ts`、`cache_days <= 0` 视为关闭。
-- 全平台：QQ 系合并转发改为能力探测（排除 `qq_official`），其他平台自动普通消息；长结果 1800 字符按行分段。
-- 老配置安全迁移：只补新增键，不覆盖已有值。
-- 新增本 README、插件图标（512×512）与 `repo` 字段；配置项 47 项。
-
+- 首个按 KiraAI v3.1.2 完整审计的版本；新增 DeepSeek 官方图搜（旧 web_search）、IQDB 工具通道开关、全平台发送、老配置迁移、缓存修复。
 </details>
+
+---
+
+## 十、致谢 / 引擎来源
+
+搜索能力由以下公开服务提供：SauceNAO、IQDB、trace.moe、百度识图、Yandex Images、Google Gemini、阿里云百炼（千问）、DeepSeek（智搜 + Search API）、SerpApi（Google Lens）、litterbox 图床。
+各服务的使用条款、免费额度与收费规则以其官网为准；本插件只是调用方，不托管任何图片内容。
