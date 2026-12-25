@@ -174,6 +174,16 @@ async def main():
     check("SauceNAO 多 URL", "sauce.example/2" in txt)
     check("百度页面标题+URL", "Page Title" in txt and "https://b.example/1" in txt and "utm_source" not in txt)
     check("尾部仅为线索", "以上仅为搜索线索" in txt)
+    edge = {"iqdb": {"matches": [{"site": None, "sim": None, "url": None}]},
+            "tracemoe": {"results": [{"sim": None, "title": None, "episode": None}]}}
+    try:
+        p._format_llm(edge)
+        p._format_user(edge)
+        ok_edge = True
+    except Exception as e:
+        ok_edge = False
+        print("edge error:", e)
+    check("空字段/None 格式化不崩溃", ok_edge)
 
     print()
     print("═══ 3) SauceNAO 排序 + 不丢无 URL 条目")
