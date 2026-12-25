@@ -144,6 +144,16 @@ async def main():
     check("default cache 0", p.cache_days == 0)
     check("default fast_engines_first False", p.fast_engines_first is False)
     check("default baidu_fetch_titles True", p.baidu_fetch_titles is True)
+    # 存量用户旧配置：缺新键时迁移补默认，不覆盖已有值
+    old_cfg = load_cfg()
+    for k in ("fast_engines_first", "tool_search_budget"):
+        old_cfg["section_basic"].pop(k, None)
+    for k in ("deepseek_search_enabled", "deepseek_search_base_url", "deepseek_search_timeout", "deepseek_search_in_tool", "deepseek_search_top_n"):
+        old_cfg["section_deepseek"].pop(k, None)
+    old_cfg["section_baidu"].pop("baidu_fetch_titles", None)
+    old_cfg["section_command"].pop("forward_timeout_fallback", None)
+    p_old = mod.ImageSearchPlugin(Ctx(os.path.join(_TMP, "old_data")), old_cfg)
+    check("旧配置迁移默认值", p_old.enable_deepseek_search is True and p_old.deepseek_search_top_n == 5 and p_old.baidu_fetch_titles is True and p_old.forward_timeout_fallback is True and p_old.fast_engines_first is False)
 
     print()
     print("═══ 2) 输出格式：命名/无置信措辞/top_n/条目/百度 URL")
