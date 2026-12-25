@@ -157,7 +157,7 @@
 - **取图**：统一单次取图（URL 直连一次/回退 `to_path`），本地算 md5；修复旧版开缓存时 URL 双下载；大小上限 32 MiB；魔数校验 JPEG/PNG/GIF/WebP/BMP。
 - **压缩**：只在需缩放/>2MB/格式不支持时重编码（JPEG q88，1024 长边），小图保持原样不放大；三个视觉引擎共享一次变体，`asyncio.to_thread` 不阻塞事件循环。
 - **并发**：所有引擎并行；每引擎 `wait_for` 硬超时 + 工具全局 deadline；命令后台任务受信号量限制（4 并发）、done callback 自清理、`terminate` 取消回收。
-- **安全**：`file_path` 只允许 KiraAI data 目录内、必须是真实图片且 ≤32 MiB；自定义 `--data` 目录会正确映射；防止任意本地文件外传。
+- **安全**：`file_path` 允许任意目录（支持用户自定义/挂载路径），但必须是真实图片（JPEG/PNG/GIF/WebP/BMP 魔数校验）且 ≤32 MiB；自定义 `--data` 目录会正确映射；非图片/超限文件拒绝，防止本地配置文件/密钥外传。
 
 ---
 
@@ -207,7 +207,7 @@ A：旧智搜用 `deepseek_base_url`（支持 `.../v1` 或完整 `/chat/completi
 - 百度识图：相似图输出完整 URL；新增 `baidu_fetch_titles`（默认开）best-effort 抓页面标题；`same` 保留标题+摘要。
 - 性能：命令通道后台化（不占 `ON_IM_MESSAGE` 信号量）+ 两阶段补发（快/慢，不丢引擎）；工具全局 deadline + 每引擎 `wait_for`；单次取图（修复 URL 双下载）；压缩只缩不放、一次共享、to_thread。
 - 缓存：`cache_days=0` 默认不读不写；去掉负缓存；开启后只缓存全成功结果 + 配置指纹 + 版本 + 原子写 + 坏条目容错 + URL→md5 LRU。
-- 安全：`file_path` 限制在 data 目录、校验图片魔数/大小；自定义 `--data` 路径修正。
+- 安全：`file_path` 允许任意目录（支持自定义/挂载路径），但必须是真实图片（JPEG/PNG/GIF/WebP/BMP 魔数）且 ≤32MiB，拒绝非图片/超限文件；自定义 `--data` 路径修正。
 - 兼容：Sticker/Image 支持；`ctx.send_message_chain` 优先，老核心回退；`inject` 按工具存在性注入且 `tools` Prompt `persist=False` 防重复；命令事件立即 discard/stop。
 - 转发：超时不再换 action/fmt 重试；`forward_timeout_fallback` 默认开（纯文本兜底）。
 - 测试：重写 `tests/test_forward_timeout.py`，新增 `tests/test_v250_audit.py`；在 KiraAI v3.5.2/3.5.3/3.5.4 真实加载器通过。

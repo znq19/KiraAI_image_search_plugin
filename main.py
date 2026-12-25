@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import stat
 import time
 import uuid
 from pathlib import Path
@@ -1900,14 +1901,18 @@ class ImageSearchPlugin(BasePlugin):
                 candidates.append(root / raw[5:])
             candidates.append(Path.cwd() / raw)
             candidates.append(root / raw)
+        seen = set()
         for c in candidates:
             try:
                 if not c.exists() or not c.is_file():
                     continue
                 rc = c.resolve()
-                if rc != root and root not in rc.parents:
+                if rc in seen:
                     continue
+                seen.add(rc)
                 st = rc.stat()
+                if not stat.S_ISREG(st.st_mode):
+                    return None, "不是普通文件"
                 if st.st_size <= 0:
                     return None, "图片文件为空"
                 if st.st_size > _MAX_IMAGE_BYTES:
@@ -1919,7 +1924,7 @@ class ImageSearchPlugin(BasePlugin):
                 return rc, ""
             except Exception:
                 continue
-        return None, f"找不到图片文件或不允许访问: {file_path}"
+        return None, f"找不到图片文件或不是支持的图片: {file_path}"
 
     async def _download_image_direct(self, url: str) -> bytes:
         if not str(url or "").startswith(("http://", "https://")):
