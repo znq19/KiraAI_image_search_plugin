@@ -79,9 +79,9 @@
     "fields": {
       "enable_deepseek": {
         "type": "switch",
-        "name": "启用 DeepSeek 智搜（旧 web_search）",
+        "name": "启用 DeepSeek 智搜（web_search）",
         "default": true,
-        "hint": "旧通道：deepseek-flash 视觉 + deepseek_web_search 服务端图搜，模型自主联网搜索后成文并带引用；服务端搜索免费，只计 token。与 DeepSeek 图搜（Search API）互不替代，默认开启"
+        "hint": "DeepSeek 智搜：deepseek-flash 视觉 + deepseek_web_search 服务端联网搜索，模型自主搜索后成文并带引用；服务端搜索免费，只计 token。与 DeepSeek 图搜（Search API）并行互补，默认开启"
       },
       "deepseek_key": {
         "type": "sensitive",
@@ -93,7 +93,7 @@
         "type": "string",
         "name": "模型 ID",
         "default": "deepseek-flash",
-        "hint": "官方填 deepseek-flash；第三方 OpenAI 兼容端点填对方的模型 ID（如 opencode zen 的 deepseek-v4.1-flash）。旧名 deepseek-v4-flash-vision-exp 仍可用"
+        "hint": "官方填 deepseek-flash；第三方 OpenAI 兼容端点填对方的模型 ID（如 opencode zen 的 deepseek-v4.1-flash）。兼容模型名 deepseek-v4-flash-vision-exp 仍可用"
       },
       "deepseek_base_url": {
         "type": "string",
@@ -117,25 +117,25 @@
         "type": "integer",
         "name": "DeepSeek 智搜时限（秒）",
         "default": 60,
-        "hint": "含联网图搜的耗时；工具通道自动钳到 50 秒"
+        "hint": "含服务端联网搜索的耗时；工具通道自动钳到 50 秒"
       },
       "deepseek_in_tool": {
         "type": "switch",
         "name": "LLM 工具通道也跑 DeepSeek 智搜",
         "default": true,
-        "hint": "默认开：填了 Key 才生效；开启后 LLM 工具通道也会跑旧 DeepSeek 智搜（只计模型 token，服务端搜索免费）"
+        "hint": "默认开：填了 Key 才生效；开启后 LLM 工具通道也会跑 DeepSeek 智搜（只计模型 token，服务端搜索免费）"
       },
       "deepseek_require_search": {
         "type": "switch",
         "name": "必须联网图搜才采纳",
         "default": false,
-        "hint": "仅作用于旧 DeepSeek 智搜：默认关，未触发服务端图搜也保留结果并标注「未使用在线搜图，仅供参考」；开启后未触发图搜直接丢弃（会浪费已花 token）。DeepSeek 图搜（Search API）始终是真实搜索"
+        "hint": "仅作用于 DeepSeek 智搜：默认关，未触发服务端图搜也保留结果并标注「未使用在线搜图，仅供参考」；开启后未触发图搜直接丢弃（会浪费已花 token）。DeepSeek 图搜（Search API）始终是真实搜索"
       },
       "deepseek_search_enabled": {
         "type": "switch",
         "name": "启用 DeepSeek 图搜（Search API）",
         "default": true,
-        "hint": "新 Search API：POST /v1/tools/search type=image_to_image，返回真实网页来源（title/url/score/snippet/摘要）；每 1000 次成功且有结果的请求 5 元（0.005 元/次），失败/空结果不计费；与旧智搜并行互补，不做无搜索解读"
+        "hint": "Search API：POST /v1/tools/search type=image_to_image，返回真实网页来源（title/url/score/snippet/摘要）；每 1000 次成功且有结果的请求 5 元（0.005 元/次），失败/空结果不计费；与 DeepSeek 智搜并行互补，不做无搜索解读"
       },
       "deepseek_search_base_url": {
         "type": "string",

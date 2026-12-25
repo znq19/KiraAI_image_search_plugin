@@ -24,8 +24,8 @@
 | **trace.moe** | 动画截图：出自哪部番、第几集 | 不要 | 开（搜番专用） |
 | **百度识图** | 中文互联网：表情包、梗图、抖音/微博/B站来源 | 不要 | 开 |
 | **Yandex 识图** | 俄语区/外网索引，人物/角色补充 | 不要 | 开 |
-| **DeepSeek 智搜** | 旧 `deepseek_web_search`：模型自主联网图搜 + 成文 + 引用 | 要（只计 token） | 开（没填自动停用） |
-| **DeepSeek 图搜（Search API）★推荐** | 新 `/v1/tools/search` `image_to_image`：快速结构化来源（title/url/score/摘要） | 要（0.005 元/次成功且有结果） | 开（没填自动停用） |
+| **DeepSeek 智搜** | `deepseek_web_search`：模型自主联网图搜 + 成文 + 引用 | 要（只计 token） | 开（没填自动停用） |
+| **DeepSeek 图搜（Search API）★推荐** | `/v1/tools/search` `image_to_image`：快速结构化来源（title/url/score/摘要） | 要（0.005 元/次成功且有结果） | 开（没填自动停用） |
 | **Gemini 谷歌AI搜索** | Gemini + Google Search grounding | 要（有免费额度） | 开（没填自动停用） |
 | **千问图搜图（不推荐）** | 阿里云百炼图搜图，慢且按次收费 | 要 | 开（没填自动停用） |
 | **Google Lens（SerpApi）** | 通用图片、实物、网页来源 | 要（100次/月免费） | 关 |
@@ -34,8 +34,8 @@
 > **命令直达（`/搜图`、`/搜番`）默认关闭**，需在 WebUI 打开；LLM 工具默认开启。
 
 **DeepSeek 双引擎分工（互不替代）：**
-- `[DeepSeek 智搜]`：旧 `deepseek-flash + deepseek_web_search`，模型自主联网搜索后**写成结论**并带引用；服务端搜索免费，只算 token。
-- `[DeepSeek 图搜]`：新 Search API `POST /v1/tools/search`，只返回**真实网页来源列表**（`score / title / url / snippet / 摘要`），1 秒级；由主 LLM 或旧智搜成文。
+- `[DeepSeek 智搜]`：`deepseek-flash + deepseek_web_search`，模型自主联网搜索后**写成结论**并带引用；服务端搜索免费，只算 token。
+- `[DeepSeek 图搜]`：Search API `POST /v1/tools/search`，只返回**真实网页来源列表**（`score / title / url / snippet / 摘要`），1 秒级；由主 LLM 或 DeepSeek 智搜成文。
 - **不做任何“无搜索解读”**；两者默认都开，可各自单独关闭。
 
 ---
@@ -85,24 +85,24 @@
 | `cache_days` | **0** | 默认不缓存（不读不写不算 md5）；填 >0 才开启安全正缓存（见下） |
 | `enable_min_sim` / `min_similarity` | 开 / 40 | 只作用于 SauceNAO/IQDB/trace.moe 的相似度阈值；不影响 Search API 原始 score |
 
-### DeepSeek 智搜（旧 web_search）
+### DeepSeek 智搜（web_search 联网成文）
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| `enable_deepseek` | 开 | 旧 `deepseek-flash + deepseek_web_search` 成文通道 |
+| `enable_deepseek` | 开 | `deepseek-flash + deepseek_web_search` 成文通道 |
 | `deepseek_key` | 空 | platform.deepseek.com 创建 |
 | `deepseek_model` | `deepseek-flash` | 官方填 `deepseek-flash` |
 | `deepseek_base_url` | `https://api.deepseek.com` | 兼容第三方 OpenAI 端点（`/v1`、完整 `/chat/completions` 均可） |
 | `deepseek_extra_headers` / `deepseek_extra_body` | `{}` | 第三方端点额外参数 |
 | `deepseek_timeout` | 60 | 工具通道自动钳到 50 秒 |
-| `deepseek_in_tool` | 开 | 工具通道也跑旧智搜 |
-| `deepseek_require_search` | 关 | 仅旧智搜：未触发服务端图搜时是否丢弃；默认保留并标注「未使用在线搜图，仅供参考」 |
+| `deepseek_in_tool` | 开 | 工具通道也跑 DeepSeek 智搜 |
+| `deepseek_require_search` | 关 | 仅 DeepSeek 智搜：未触发服务端图搜时是否丢弃；默认保留并标注「未使用在线搜图，仅供参考」 |
 
 ### DeepSeek 图搜（Search API）
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| `deepseek_search_enabled` | 开 | 启用新 Search API `image_to_image` |
+| `deepseek_search_enabled` | 开 | 启用 Search API `image_to_image` |
 | `deepseek_search_base_url` | `https://api.deepseek.com` | 独立 Base URL，自动补 `/v1/tools/search` |
 | `deepseek_search_top_n` | **5** | 展示给主 LLM 的条数（1–10）；实际请求 `count = max(10, top_n*2)`（同价多取候选；`count` 不影响计费） |
 | `deepseek_search_timeout` | 20 | 总预算（含 1 次 408/429/5xx 重试） |
@@ -110,7 +110,7 @@
 
 - 请求：`POST /v1/tools/search`，`type=image_to_image`，`image.base64`（纯 Base64），`need_content=false`（不返回网页正文，仍保留 `snippet` 与 600–800 字 `summary`）。
 - 输出：`[DeepSeek 图搜] N条（score 0-3）:`，**全部列出 top_n 条**，不按分数分类、不写“置信/强相关/优质”等判断；原始 `score` 供参考。
-- 计费（官方 2026-12 页面）：**Search API（文本与图片搜索）每 1,000 次成功请求 5 元 = 0.005 元/次**；只有 HTTP 200 且 `results` 非空才计费；失败、无结果、超时不计费；QPS 100。**旧服务端搜索自 2026-11-18 起免费，只算 token**。
+- 计费（官方 2026-12 页面）：**Search API（文本与图片搜索）每 1,000 次成功请求 5 元 = 0.005 元/次**；只有 HTTP 200 且 `results` 非空才计费；失败、无结果、超时不计费；QPS 100。**模型调用触发的服务端搜索自 2026-11-18 起免费，只算 token**。
 
 ### 百度识图
 
@@ -151,10 +151,10 @@
 - 手动开启 `cache_days>0` 时：
   - 只缓存“本轮实际尝试的引擎全部成功、无异常”的完整结果；部分失败不写；
   - 缓存键 = md5 + 引擎集合/通道 + 配置指纹（版本、引擎开关、模型、条数、阈值等）；改配置自动失效；
-  - 条目严格校验（版本/ts/结构），坏条目/旧版缓存忽略；
+  - 条目严格校验（版本/ts/结构），坏条目/历史缓存忽略；
   - `asyncio.to_thread` + 临时文件 + `os.replace` 原子写；
   - URL 图有 10 分钟 URL→md5 LRU，命中缓存时 0 下载。
-- **取图**：统一单次取图（URL 直连一次/回退 `to_path`），本地算 md5；修复旧版开缓存时 URL 双下载；大小上限 32 MiB；魔数校验 JPEG/PNG/GIF/WebP/BMP。
+- **取图**：统一单次取图（URL 直连一次/回退 `to_path`），本地算 md5；修复此前开缓存时 URL 双下载；大小上限 32 MiB；魔数校验 JPEG/PNG/GIF/WebP/BMP。
 - **压缩**：JPEG/PNG 小图保持原样不重编码；需缩放/>2MB/WebP/GIF/BMP 时转 JPEG（q88，1024 长边，GIF 取首帧）；三个视觉引擎共享一次变体，`asyncio.to_thread` 不阻塞事件循环。
 - **并发**：所有引擎并行；每引擎 `wait_for` 硬超时 + 工具全局 deadline；命令后台任务受信号量限制（4 并发）、done callback 自清理、`terminate` 取消回收。
 - **安全**：`file_path` 允许任意目录（支持用户自定义/挂载路径），但必须是真实图片（JPEG/PNG/GIF/WebP/BMP 魔数校验）且 ≤32 MiB；自定义 `--data` 目录会正确映射；非图片/超限文件拒绝，防止本地配置文件/密钥外传。
@@ -170,22 +170,22 @@ A：SauceNAO 的 H-Misc（nhentai/E-Hentai）等索引不返回 `ext_urls`；条
 A：百度 `simipic` 接口本身只返回 `fromUrl/thumbUrl/objUrl`，没有标题或摘要；开启 `baidu_fetch_titles` 会抓来源页 `<title>`，抓不到只显示 URL。百度返回 `same` 卡片时直接用其标题+摘要。
 
 **Q：DeepSeek 图搜和智搜选哪个？**
-A：默认两个都开：智搜负责搜索后成文（旧 web_search，搜索免费只算 token），图搜负责更快/更多的结构化来源（Search API，0.005 元/次成功且有结果）。互不替代。图3那种没有公开索引的漫画页两者都可能找不到；此时会如实说不确定，不硬编。
+A：默认两个都开：智搜负责搜索后成文（web_search 通道，搜索免费只算 token），图搜负责更快/更多的结构化来源（Search API，0.005 元/次成功且有结果）。互不替代。图3那种没有公开索引的漫画页两者都可能找不到；此时会如实说不确定，不硬编。
 
 **Q：会不会缓存错误结果？**
 A：默认不缓存；开启后也不缓存部分失败/异常结果，不做负缓存；配置变化自动失效；坏缓存自动忽略。
 
-**Q：老用户升级后，新 Search API 会自动开吗？配置在哪改？**
-A：会自动补齐并默认开启：`deepseek_search_enabled=true`（独立于旧 `enable_deepseek`，旧开关只控制旧 DeepSeek 智搜）、`deepseek_search_in_tool=true`、`deepseek_search_top_n=5`、`deepseek_search_base_url=https://api.deepseek.com`、`deepseek_search_timeout=20`。WebUI 的 DeepSeek 配置组里都能看到并修改（旧配置文件缺这些键时，KiraAI 加载插件会自动补默认值并写回，不覆盖已有值）；不想用新 Search API 关掉 `deepseek_search_enabled` 即可；若只不想在工具通道跑，可关 `deepseek_search_in_tool`（注意它与旧 `deepseek_in_tool` 独立，旧用户升级后建议按需确认）。`need_content` 固定为 `false`（只取 snippet/摘要，省流量/Token），不是隐藏配置。
+**Q：老用户升级后，Search API 会自动开吗？配置在哪改？**
+A：会自动补齐并默认开启：`deepseek_search_enabled=true`（独立于 `enable_deepseek`，该开关只控制 DeepSeek 智搜）、`deepseek_search_in_tool=true`、`deepseek_search_top_n=5`、`deepseek_search_base_url=https://api.deepseek.com`、`deepseek_search_timeout=20`。WebUI 的 DeepSeek 配置组里都能看到并修改（已有配置文件缺这些键时，KiraAI 加载插件会自动补默认值并写回，不覆盖已有值）；不想用 Search API 关掉 `deepseek_search_enabled` 即可；若只不想在工具通道跑，可关 `deepseek_search_in_tool`（注意它与 `deepseek_in_tool` 独立，升级后建议按需确认）。`need_content` 固定为 `false`（只取 snippet/摘要，省流量/Token），不是隐藏配置。
 
 **Q：为什么命令结果分两条消息？**
 A：`/搜图` 先发快引擎结果，慢引擎（Yandex/千问/IQDB）在后台补发；不会丢引擎、不阻塞其它消息。设置 `fast_engines_first` 可让工具通道在强命中时跳过慢引擎（默认关）。
 
 **Q：转发超时会重复发吗？**
-A：超时视为“可能已送达”，不再换 action/fmt 重试（旧版最多 4 次 + 降级文本）；默认发一次纯文本兜底以避免吞消息。把 `forward_timeout_fallback` 关掉可彻底避免超时重发。
+A：超时视为“可能已送达”，不再换 action/fmt 重试（此前最多 4 次 + 降级文本）；默认发一次纯文本兜底以避免吞消息。把 `forward_timeout_fallback` 关掉可彻底避免超时重发。
 
 **Q：怎么设置第三方 DeepSeek 兼容端点？**
-A：旧智搜用 `deepseek_base_url`（支持 `.../v1` 或完整 `/chat/completions`）+ `deepseek_model` + 额外头/体。第三方通常不支持新 Search API，请关闭 `deepseek_search_enabled` 或单独配置 `deepseek_search_base_url`。
+A：DeepSeek 智搜用 `deepseek_base_url`（支持 `.../v1` 或完整 `/chat/completions`）+ `deepseek_model` + 额外头/体。第三方通常不支持 Search API，请关闭 `deepseek_search_enabled` 或单独配置 `deepseek_search_base_url`。
 
 ---
 
@@ -194,7 +194,7 @@ A：旧智搜用 `deepseek_base_url`（支持 `.../v1` 或完整 `/chat/completi
 - 框架能力：`@on.im_message(Priority.HIGH)`（命令直达，后台化）、`@on.llm_request()`（仅在实际存在对应工具时注入静态提示，`tools` Prompt 设 `persist=False`）、`@register.tool`（`search_image` / `search_anime`）、`ctx.send_message_chain`（老核心回退 `ctx.message_processor.send_message_chain`）、`ctx.get_plugin_data_dir()`。
 - 支持 KiraAI v3.5.2 / v3.5.3 / v3.5.4 真实 `PluginManager` 加载与重载；manifest `core_version: >=2.6.1`。
 - 测试：`KIRA_FW=/path/to/KiraAI python3 tests/test_forward_timeout.py`、`KIRA_FW=/path/to/KiraAI python3 tests/test_v250_audit.py`（离线回归：schema、格式、SauceNAO 排序、Search API 请求、Sticker、路径安全、缓存、命令后台、inject、压缩）。
-- 真实 API 实测（2026-12-26）：DeepSeek Search API `image_to_image`、旧 DeepSeek 智搜、SauceNAO（含无 ext_urls 行为）、百度（simipic 标题抓取）、Yandex 均通过；图2《异环》安魂曲表情包命中，图3 无可靠出处并如实返回线索。
+- 真实 API 实测（2026-12-26）：DeepSeek Search API `image_to_image`、DeepSeek 智搜、SauceNAO（含无 ext_urls 行为）、百度（simipic 标题抓取）、Yandex 均通过；图2《异环》安魂曲表情包命中，图3 无可靠出处并如实返回线索。
 
 ---
 
@@ -204,7 +204,7 @@ A：旧智搜用 `deepseek_base_url`（支持 `.../v1` 或完整 `/chat/completi
 <summary>v2.5.0（2026-12-26）</summary>
 
 - 新增 **DeepSeek 图搜（Search API）**：`POST /v1/tools/search` `image_to_image`，1s 级结构化来源（score/title/url/snippet/摘要），`deepseek_search_top_n` 默认 5，`need_content=false`，独立 Base URL、超时、工具通道开关；408/429/5xx 重试 1 次。
-- 命名：旧 `deepseek_web_search` 输出块改为 `[DeepSeek 智搜]`，新 Search API 为 `[DeepSeek 图搜]`；不做无搜索解读。
+- 命名：`deepseek_web_search` 输出块为 `[DeepSeek 智搜]`，Search API 为 `[DeepSeek 图搜]`；不做无搜索解读。
 - 输出格式重构：去掉 `x置信/无外链/没有强相关结果/优质` 等措辞，只保留原始分数/百分比 + “仅为线索”；去掉 LLM 输出里的引擎状态行；URL 全内联并去 `utm_*`；SauceNAO 的 `source` 以 `条目:` 仅在不重复时展示。
 - SauceNAO：按 similarity 降序排序后再截取（修复高相似带链接结果被截掉的 bug）；无 `ext_urls` 条目保留，不再写“无外链”；URL 最多 3 个。
 - 百度识图：相似图输出完整 URL；新增 `baidu_fetch_titles`（默认开）best-effort 抓页面标题；`same` 保留标题+摘要。
@@ -232,7 +232,7 @@ A：旧智搜用 `deepseek_base_url`（支持 `.../v1` 或完整 `/chat/completi
 <details>
 <summary>v2.4.0（2026-11-14）</summary>
 
-- 首个按 KiraAI v3.1.2 完整审计的版本；新增 DeepSeek 官方图搜（旧 web_search）、IQDB 工具通道开关、全平台发送、老配置迁移、缓存修复。
+- 首个按 KiraAI v3.1.2 完整审计的版本；新增 DeepSeek 官方图搜（web_search）、IQDB 工具通道开关、全平台发送、老配置迁移、缓存修复。
 </details>
 
 ---

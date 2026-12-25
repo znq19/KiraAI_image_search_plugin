@@ -196,7 +196,7 @@ class ImageSearchPlugin(BasePlugin):
                     added.append(f"{section}.{key}")
         if added:
             logger.info(
-                f"[image_search] 检测到旧版配置，已安全补全 {len(added)} 项（不覆盖已有值）: "
+                f"[image_search] 检测到配置文件缺少新项，已安全补全 {len(added)} 项（不覆盖已有值）: "
                 + ", ".join(added)
             )
 
@@ -432,7 +432,7 @@ class ImageSearchPlugin(BasePlugin):
                     valid = dict(items[-_CACHE_MAX:])
                 self._cache = valid
                 if bad:
-                    logger.warning(f"[image_search] 缓存中有 {bad} 条旧版/损坏条目，已忽略")
+                    logger.warning(f"[image_search] 缓存中有 {bad} 条历史/损坏条目，已忽略")
         except Exception as e:
             logger.warning(f"[image_search] 缓存读取失败: {e}")
             self._cache = {}
@@ -1311,7 +1311,7 @@ class ImageSearchPlugin(BasePlugin):
         """DeepSeek Search API：POST /v1/tools/search，type=image_to_image。
 
         只返回结构化网页来源（title/url/snippet/summary/score/site/date），
-        不做模型总结；成文交给旧 DeepSeek 智搜或主 LLM。
+        不做模型总结；成文交给 DeepSeek 智搜或主 LLM。
         """
         if not self.deepseek_key:
             raise RuntimeError("未配置 DeepSeek API Key")
@@ -2713,7 +2713,7 @@ class ImageSearchPlugin(BasePlugin):
         if results.get("qwen_skipped"):
             lines.append("[千问图搜图] 本次未运行（LLM 工具通道默认关闭千问）")
 
-        # 旧 DeepSeek 智搜（模型联网搜索 + 成文）
+        # DeepSeek 智搜（模型联网搜索 + 成文）
         dsr = results.get("deepseek")
         if isinstance(dsr, dict) and dsr.get("text"):
             has_any = True
