@@ -176,7 +176,7 @@ A：默认两个都开：智搜负责搜索后成文（旧 web_search，搜索�
 A：默认不缓存；开启后也不缓存部分失败/异常结果，不做负缓存；配置变化自动失效；坏缓存自动忽略。
 
 **Q：老用户升级后，新 Search API 会自动开吗？配置在哪改？**
-A：会自动补齐并默认开启：`deepseek_search_enabled=true`（独立于旧 `enable_deepseek`，旧开关只控制旧 DeepSeek 智搜）、`deepseek_search_in_tool=true`、`deepseek_search_top_n=5`、`deepseek_search_base_url=https://api.deepseek.com`、`deepseek_search_timeout=20`。WebUI 的 DeepSeek 配置组里都能看到并修改（旧配置文件缺这些键时，KiraAI 加载插件会自动补默认值并写回，不覆盖已有值）；不想用新 Search API 关掉 `deepseek_search_enabled` 即可。`need_content` 固定为 `false`（只取 snippet/摘要，省流量/Token），不是隐藏配置。
+A：会自动补齐并默认开启：`deepseek_search_enabled=true`（独立于旧 `enable_deepseek`，旧开关只控制旧 DeepSeek 智搜）、`deepseek_search_in_tool=true`、`deepseek_search_top_n=5`、`deepseek_search_base_url=https://api.deepseek.com`、`deepseek_search_timeout=20`。WebUI 的 DeepSeek 配置组里都能看到并修改（旧配置文件缺这些键时，KiraAI 加载插件会自动补默认值并写回，不覆盖已有值）；不想用新 Search API 关掉 `deepseek_search_enabled` 即可；若只不想在工具通道跑，可关 `deepseek_search_in_tool`（注意它与旧 `deepseek_in_tool` 独立，旧用户升级后建议按需确认）。`need_content` 固定为 `false`（只取 snippet/摘要，省流量/Token），不是隐藏配置。
 
 **Q：为什么命令结果分两条消息？**
 A：`/搜图` 先发快引擎结果，慢引擎（Yandex/千问/IQDB）在后台补发；不会丢引擎、不阻塞其它消息。设置 `fast_engines_first` 可让工具通道在强命中时跳过慢引擎（默认关）。
