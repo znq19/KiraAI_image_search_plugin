@@ -155,7 +155,7 @@
   - `asyncio.to_thread` + 临时文件 + `os.replace` 原子写；
   - URL 图有 10 分钟 URL→md5 LRU，命中缓存时 0 下载。
 - **取图**：统一单次取图（URL 直连一次/回退 `to_path`），本地算 md5；修复旧版开缓存时 URL 双下载；大小上限 32 MiB；魔数校验 JPEG/PNG/GIF/WebP/BMP。
-- **压缩**：只在需缩放/>2MB/格式不支持时重编码（JPEG q88，1024 长边），小图保持原样不放大；三个视觉引擎共享一次变体，`asyncio.to_thread` 不阻塞事件循环。
+- **压缩**：JPEG/PNG 小图保持原样不重编码；需缩放/>2MB/WebP/GIF/BMP 时转 JPEG（q88，1024 长边，GIF 取首帧）；三个视觉引擎共享一次变体，`asyncio.to_thread` 不阻塞事件循环。
 - **并发**：所有引擎并行；每引擎 `wait_for` 硬超时 + 工具全局 deadline；命令后台任务受信号量限制（4 并发）、done callback 自清理、`terminate` 取消回收。
 - **安全**：`file_path` 允许任意目录（支持用户自定义/挂载路径），但必须是真实图片（JPEG/PNG/GIF/WebP/BMP 魔数校验）且 ≤32 MiB；自定义 `--data` 目录会正确映射；非图片/超限文件拒绝，防止本地配置文件/密钥外传。
 

@@ -1900,8 +1900,13 @@ class ImageSearchPlugin(BasePlugin):
         if p.is_absolute():
             candidates.append(p)
         else:
-            if raw.startswith("data/") or raw.startswith("data\\"):
+            if raw.startswith(("data/", "data\\")):
                 candidates.append(root / raw[5:])
+            if raw.startswith("~"):
+                try:
+                    candidates.append(Path(raw).expanduser())
+                except Exception:
+                    pass
             candidates.append(Path.cwd() / raw)
             candidates.append(root / raw)
         seen = set()
@@ -2013,6 +2018,17 @@ class ImageSearchPlugin(BasePlugin):
     async def _image_bytes(self, image) -> tuple[bytes, str]:
         loaded = await self._load_image(image)
         return loaded["bytes"], loaded["filename"]
+
+    async def _load_image_with_deadline(self, image, deadline: float | None) -> dict:
+        if deadline is None:
+            return await self._load_image(image)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.2:
+            raise RuntimeError("图片下载超时（工具预算已用尽）")
+        try:
+            return await asyncio.wait_for(self._load_image(image), timeout=remaining)
+        except asyncio.TimeoutError as e:
+            raise RuntimeError("图片下载超时（工具预算已用尽）") from e
 
     async def _run_serpapi(self, client, upload_client, img_bytes: bytes, filename: str,
                           source_url: str | None) -> dict:
@@ -2241,7 +2257,7 @@ class ImageSearchPlugin(BasePlugin):
                 if cached:
                     return cached
             if loaded is None:
-                loaded = await self._load_image(image)
+                loaded = await self._load_image_with_deadline(image, deadline)
             md5 = loaded["md5"]
             if url:
                 self._url_md5_set(url, md5)
@@ -2251,7 +2267,7 @@ class ImageSearchPlugin(BasePlugin):
                 return cached
         else:
             if loaded is None:
-                loaded = await self._load_image(image)
+                loaded = await self._load_image_with_deadline(image, deadline)
 
         img_bytes = loaded["bytes"]
         filename = loaded["filename"]
@@ -2709,12 +2725,10 @@ class ImageSearchPlugin(BasePlugin):
                 cu = _clean_url(url)
                 if cu:
                     srcs.append({"title": title or cu, "url": cu})
-            used = 0
             for src in self._dedupe_urls(srcs):
                 if _norm_url_key(src["url"]) in search_keys:
                     continue
                 lines.append(f"  来源: {_truncate_text(src['title'], 60)} — {src['url']}")
-                used += 1
                 break
         elif isinstance(dsr, Exception):
             lines.append(f"[DeepSeek 智搜] 查询失败: {dsr}")
@@ -2839,6 +2853,7 @@ class ImageSearchPlugin(BasePlugin):
         if isinstance(tm, dict):
             for r in tm.get("results") or []:
                 has_any = True
+                sim = float(r.get("sim") or 0)
                 ep = f" 第{r['episode']}集" if r.get("episode") else ""
                 cn = f"（{r['title_cn']}）" if r.get("title_cn") else ""
                 ts = ""
@@ -2846,7 +2861,7 @@ class ImageSearchPlugin(BasePlugin):
                     sec = int(r["from"])
                     ts = f" 时间 {sec // 60:02d}:{sec % 60:02d}"
                 extra = f" {_clean_url(r['site_url'])}" if r.get("site_url") else ""
-                lines.append(f"[trace.moe] 动画截图出自《{r['title']}》{cn}{ep} (相似度{r['sim']}%){ts}{extra}")
+                lines.append(f"[trace.moe] 动画截图出自《{r.get('title') or ''}》{cn}{ep} (相似度{sim:g}%){ts}{extra}")
         elif isinstance(tm, Exception):
             lines.append(f"[trace.moe] 查询失败: {tm}")
 
@@ -2898,7 +2913,8 @@ class ImageSearchPlugin(BasePlugin):
         if isinstance(iq, dict):
             for r in (iq.get("matches") or [])[: self.max_results]:
                 has_any = True
-                lines.append(f"[IQDB] {r['site']} 图库匹配度{r['sim']:.0f}% {_clean_url(r['url'])}".rstrip())
+                sim = float(r.get("sim") or 0)
+                lines.append(f"[IQDB] {r.get('site') or ''} 图库匹配度{sim:.0f}% {_clean_url(r.get('url') or '')}".rstrip())
             if not (iq.get("matches")) and iq.get("filtered_out"):
                 lines.append(f"[IQDB] 匹配度均低于阈值{self.min_similarity}%，未显示")
         elif isinstance(iq, Exception):
@@ -3047,13 +3063,14 @@ class ImageSearchPlugin(BasePlugin):
         tm = results.get("tracemoe")
         if isinstance(tm, dict) and tm.get("results"):
             for r in tm["results"]:
+                sim = float(r.get("sim") or 0)
                 ep = f" 第{r['episode']}集" if r.get("episode") else ""
                 cn = f"（{r['title_cn']}）" if r.get("title_cn") else ""
                 ts = ""
                 if r.get("from") is not None:
                     sec = int(r["from"])
                     ts = f" {sec // 60:02d}:{sec % 60:02d}"
-                lines.append(f"【番剧截图】《{r['title']}》{cn}{ep} ({r['sim']}%){ts}")
+                lines.append(f"【番剧截图】《{r.get('title') or ''}》{cn}{ep} ({sim:g}%){ts}")
 
         sau = results.get("saucenao")
         if isinstance(sau, dict) and sau.get("results"):
@@ -3088,7 +3105,8 @@ class ImageSearchPlugin(BasePlugin):
         if isinstance(iq, dict) and iq.get("matches"):
             lines.append("【IQDB 匹配】")
             for r in iq["matches"][: self.max_results]:
-                lines.append(f"· {r['site']} {r['sim']:.0f}%\n  {_clean_url(r['url'])}")
+                sim = float(r.get("sim") or 0)
+                lines.append(f"· {r.get('site') or ''} {sim:.0f}%\n  {_clean_url(r.get('url') or '')}")
 
         if len(lines) == 1:
             lines.append("没有搜到有效结果，可以换更清晰的图试试。")
