@@ -1,15 +1,20 @@
-"""以图搜图插件：Google Lens + SauceNAO + trace.moe，双通道（LLM 工具 / 命令直达）。"""
+"""以图搜图插件：SauceNAO / 百度 / Yandex / Gemini / 千问 / DeepSeek 智搜 / DeepSeek 图搜(Search API) / trace.moe / Google Lens，双通道（LLM 工具 / 命令直达）。"""
 
 import asyncio
 import base64
 import contextlib
+import hashlib
 import html
 import importlib.util
 import io
 import json
+import os
 import re
+import stat
 import time
+import uuid
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -17,6 +22,10 @@ from core.plugin import BasePlugin, logger, on, Priority, register
 from core.chat.message_utils import KiraMessageBatchEvent, KiraMessageEvent
 from core.chat import MessageChain
 from core.chat.message_elements import Text, Image, Reply
+try:
+    from core.chat.message_elements import Sticker
+except Exception:  # 老核心可能没有 Sticker
+    Sticker = Image
 from core.provider import LLMRequest
 from core.utils.path_utils import get_data_path
 
@@ -31,6 +40,65 @@ _IQDB_MIN_INTERVAL = 5
 _BAIDU_MIN_INTERVAL = 3
 _YANDEX_MIN_INTERVAL = 3  # Yandex 免 key 限速
 _CACHE_MAX = 500
+_PLUGIN_VERSION = "2.5.0"
+_CACHE_VERSION = 2
+_MAX_IMAGE_BYTES = 32 * 1024 * 1024
+_MAX_URL_MD5 = 256
+_URL_MD5_TTL = 600
+_DROP_URL_PARAMS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "from", "spm_id_from", "vd_source", "share_source", "share_medium",
+    "share_plat", "share_session_id", "share_tag", "timestamp", "unique_k",
+}
+_GENERIC_PAGE_TITLES = ("小红书 - 你访问的页面不见了", "百度安全验证")
+
+
+def _clean_url(url) -> str:
+    u = str(url or "").strip()
+    if not u:
+        return ""
+    try:
+        sp = urlsplit(u)
+        params = parse_qsl(sp.query, keep_blank_values=True)
+        kept = [(k, v) for k, v in params if k not in _DROP_URL_PARAMS and not k.lower().startswith("utm_")]
+        path = sp.path
+        if path and path != "/":
+            path = path.rstrip("/") or "/"
+        return urlunsplit((sp.scheme, sp.netloc, path, urlencode(kept), ""))
+    except Exception:
+        return u
+
+
+def _norm_url_key(url) -> str:
+    u = _clean_url(url)
+    u = re.sub(r"^https?://", "", u, flags=re.I)
+    u = re.sub(r"^(www|m)\.", "", u, flags=re.I)
+    return u.lower().rstrip("/")
+
+
+def _truncate_text(value, limit: int) -> str:
+    t = str(value or "").strip().replace("\n", " ")
+    return t if len(t) <= limit else t[:limit] + "…"
+
+
+def _sniff_image_mime(data: bytes) -> str:
+    if not data:
+        return ""
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:2] == b"BM":
+        return "image/bmp"
+    return ""
+
+
+def _is_image_element(el) -> bool:
+    return isinstance(el, (Image, Sticker))
 
 
 def _supports_timeout(fn) -> bool:
@@ -55,6 +123,10 @@ class _QwenResponsesHttpError(RuntimeError):
 class ImageSearchPlugin(BasePlugin):
     # 老版本配置的安全迁移表：只补缺失键，绝不覆盖用户已保存的值。
     _MIGRATION_DEFAULTS = {
+        "section_basic": {
+            "fast_engines_first": False,
+            "tool_search_budget": 45,
+        },
         "section_deepseek": {
             "enable_deepseek": True,
             "deepseek_key": "",
@@ -65,8 +137,15 @@ class ImageSearchPlugin(BasePlugin):
             "deepseek_timeout": 60,
             "deepseek_in_tool": True,
             "deepseek_require_search": False,
+            "deepseek_search_enabled": True,
+            "deepseek_search_base_url": "https://api.deepseek.com",
+            "deepseek_search_timeout": 20,
+            "deepseek_search_in_tool": True,
+            "deepseek_search_top_n": 5,
         },
         "section_anime": {"iqdb_in_tool": False, "saucenao_merge_versions": True},
+        "section_baidu": {"baidu_fetch_titles": True},
+        "section_command": {"forward_timeout": 60, "forward_timeout_fallback": True},
     }
 
     def _deepseek_chat_url(self) -> str:
@@ -117,7 +196,7 @@ class ImageSearchPlugin(BasePlugin):
                     added.append(f"{section}.{key}")
         if added:
             logger.info(
-                f"[image_search] 检测到旧版配置，已安全补全 {len(added)} 项（不覆盖已有值）: "
+                f"[image_search] 检测到配置文件缺少新项，已安全补全 {len(added)} 项（不覆盖已有值）: "
                 + ", ".join(added)
             )
 
@@ -132,6 +211,8 @@ class ImageSearchPlugin(BasePlugin):
         self.cache_days = int(basic.get("cache_days", 0) or 0)
         self.enable_min_sim = basic.get("enable_min_sim", True)
         self.min_similarity = int(basic.get("min_similarity", 40) or 0)
+        self.fast_engines_first = bool(basic.get("fast_engines_first", False))
+        self.tool_search_budget = float(basic.get("tool_search_budget", 45) or 45)
 
         net = cfg.get("section_network", {})
         self.proxy = str(net.get("proxy", "") or "").strip()
@@ -149,6 +230,7 @@ class ImageSearchPlugin(BasePlugin):
 
         baidu = cfg.get("section_baidu", {})
         self.enable_baidu = baidu.get("enable_baidu", True)
+        self.baidu_fetch_titles = bool(baidu.get("baidu_fetch_titles", True))
 
         yandex = cfg.get("section_yandex", {})
         self.enable_yandex = yandex.get("enable_yandex", True)
@@ -165,6 +247,13 @@ class ImageSearchPlugin(BasePlugin):
         self.deepseek_timeout = int(ds.get("deepseek_timeout", 60) or 60)
         self.deepseek_in_tool = ds.get("deepseek_in_tool", True)
         self.deepseek_require_search = ds.get("deepseek_require_search", False)
+        self.enable_deepseek_search = bool(ds.get("deepseek_search_enabled", True))
+        self.deepseek_search_base_url = str(
+            ds.get("deepseek_search_base_url", "") or "https://api.deepseek.com"
+        ).strip().rstrip("/")
+        self.deepseek_search_timeout = int(ds.get("deepseek_search_timeout", 20) or 20)
+        self.deepseek_search_in_tool = bool(ds.get("deepseek_search_in_tool", True))
+        self.deepseek_search_top_n = int(ds.get("deepseek_search_top_n", 5) or 5)
 
         qwen = cfg.get("section_qwen", {})
         self.enable_qwen = qwen.get("enable_qwen", True)
@@ -201,6 +290,7 @@ class ImageSearchPlugin(BasePlugin):
         self.send_forward = cmd.get("send_forward", True)
         # 合并转发等待回包秒数（NapCat 默认 10s，转发要打包上传内容，常不够）
         self.forward_timeout = float(cmd.get("forward_timeout", 60) or 0)
+        self.forward_timeout_fallback = bool(cmd.get("forward_timeout_fallback", True))
         self.allowed_users = [str(uid) for uid in (cmd.get("allowed_users") or [])]
 
         tool_cfg = cfg.get("section_tool", {})
@@ -217,6 +307,19 @@ class ImageSearchPlugin(BasePlugin):
         self._rate_locks: dict[str, asyncio.Lock] = {}
         self._cache: dict[str, dict] = {}
         self._cache_file: Path | None = None
+        self._cache_lock = asyncio.Lock()
+        self._url_md5: dict[str, tuple[str, float]] = {}
+        self._bg_tasks: set[asyncio.Task] = set()
+        self._bg_sem = asyncio.Semaphore(4)
+        self._forward_uncertain = False
+        self._session_deleted_handler = None
+
+    async def _on_session_deleted(self, event):
+        payload = getattr(event, "payload", None)
+        if isinstance(payload, dict):
+            sid = payload.get("session")
+            if isinstance(sid, str):
+                self._recent.pop(sid, None)
 
     async def initialize(self):
         if not self.enabled:
@@ -229,7 +332,17 @@ class ImageSearchPlugin(BasePlugin):
             logger.warning(f"[image_search] get_plugin_data_dir() 返回空，回退到 {data_dir}")
         data_dir.mkdir(parents=True, exist_ok=True)
         self._cache_file = data_dir / "cache.json"
-        self._load_cache()
+        if self.cache_days > 0:
+            self._load_cache()
+        else:
+            self._cache = {}
+        bus = getattr(self.ctx, "event_bus", None)
+        if bus is not None and callable(getattr(bus, "subscribe", None)) and self._session_deleted_handler is None:
+            try:
+                bus.subscribe("session_deleted", self._on_session_deleted)
+                self._session_deleted_handler = self._on_session_deleted
+            except Exception as e:
+                logger.debug(f"[image_search] 订阅 session_deleted 失败: {e}")
         engines = []
         if self.enable_saucenao:
             engines.append("saucenao" if self.saucenao_key else "saucenao(缺key,已停用)")
@@ -247,6 +360,8 @@ class ImageSearchPlugin(BasePlugin):
             engines.append("qwen" if self.qwen_key else "qwen(缺key,已停用)")
         if self.enable_deepseek:
             engines.append("deepseek" if self.deepseek_key else "deepseek(缺key,已停用)")
+        if self.enable_deepseek_search:
+            engines.append("deepseek_search" if self.deepseek_key else "deepseek_search(缺key,已停用)")
         if self.enable_serpapi:
             engines.append("serpapi-lens" if self.serpapi_key else "serpapi-lens(缺key,已停用)")
         logger.info(
@@ -260,58 +375,138 @@ class ImageSearchPlugin(BasePlugin):
                 logger.warning("[image_search] 未安装 Pillow，千问图片预压缩已跳过（可选依赖：pip install Pillow）")
 
     async def terminate(self):
+        bus = getattr(self.ctx, "event_bus", None)
+        handler = getattr(self, "_session_deleted_handler", None)
+        if bus is not None and handler is not None and callable(getattr(bus, "unsubscribe", None)):
+            try:
+                bus.unsubscribe("session_deleted", handler)
+            except Exception:
+                pass
+        self._session_deleted_handler = None
+        tasks = [t for t in list(self._bg_tasks) if not t.done()]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            with contextlib.suppress(BaseException):
+                await asyncio.gather(*tasks, return_exceptions=True)
+        self._bg_tasks.clear()
         self._recent.clear()
+        self._url_md5.clear()
 
     # ---------------- 缓存 ----------------
 
     def _load_cache(self):
+        if self.cache_days <= 0:
+            self._cache = {}
+            return
         try:
             if self._cache_file and self._cache_file.exists():
                 data = json.loads(self._cache_file.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    self._cache = data
-                else:
+                if not isinstance(data, dict):
                     logger.warning("[image_search] 缓存文件格式不是对象，已忽略")
                     self._cache = {}
+                    return
+                valid = {}
+                bad = 0
+                for key, entry in data.items():
+                    if not isinstance(key, str) or not isinstance(entry, dict):
+                        bad += 1
+                        continue
+                    if entry.get("v") != _CACHE_VERSION:
+                        bad += 1
+                        continue
+                    ts = entry.get("ts")
+                    result = entry.get("result")
+                    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+                        bad += 1
+                        continue
+                    if not isinstance(result, dict):
+                        bad += 1
+                        continue
+                    if not isinstance(result.get("llm_text"), str) or not isinstance(result.get("user_text"), str):
+                        bad += 1
+                        continue
+                    valid[key] = entry
+                if len(valid) > _CACHE_MAX:
+                    items = sorted(valid.items(), key=lambda kv: kv[1].get("ts", 0))
+                    valid = dict(items[-_CACHE_MAX:])
+                self._cache = valid
+                if bad:
+                    logger.warning(f"[image_search] 缓存中有 {bad} 条历史/损坏条目，已忽略")
         except Exception as e:
             logger.warning(f"[image_search] 缓存读取失败: {e}")
             self._cache = {}
 
-    def _save_cache(self):
+    def _write_cache_sync(self, text: str) -> None:
+        if not self._cache_file:
+            return
+        self._cache_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._cache_file.with_name(
+            f".{self._cache_file.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        )
         try:
-            if not self._cache_file:
-                return
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, self._cache_file)
+        finally:
+            with contextlib.suppress(Exception):
+                if tmp.exists():
+                    tmp.unlink()
+
+    async def _save_cache(self):
+        if self.cache_days <= 0 or not self._cache_file:
+            return
+        async with self._cache_lock:
             if len(self._cache) > _CACHE_MAX:
-                # 按时间淘汰最旧
                 items = sorted(self._cache.items(), key=lambda kv: kv[1].get("ts", 0))
                 self._cache = dict(items[-_CACHE_MAX:])
-            self._cache_file.write_text(
-                json.dumps(self._cache, ensure_ascii=False), encoding="utf-8"
-            )
-        except Exception as e:
-            logger.warning(f"[image_search] 缓存写入失败: {e}")
+            try:
+                payload = json.dumps(self._cache, ensure_ascii=False)
+            except Exception as e:
+                logger.warning(f"[image_search] 缓存序列化失败: {e}")
+                return
+            try:
+                await asyncio.to_thread(self._write_cache_sync, payload)
+            except Exception as e:
+                logger.warning(f"[image_search] 缓存写入失败: {e}")
 
-    def _cache_get(self, md5: str) -> dict | None:
-        if self.cache_days <= 0:
+    def _cache_get(self, key: str) -> dict | None:
+        if self.cache_days <= 0 or not key:
             return None
-        entry = self._cache.get(md5)
+        entry = self._cache.get(key)
         if not isinstance(entry, dict):
             if entry is not None:
-                self._cache.pop(md5, None)
+                self._cache.pop(key, None)
             return None
-        if time.time() - entry.get("ts", 0) > self.cache_days * 86400:
-            self._cache.pop(md5, None)
+        if entry.get("v") != _CACHE_VERSION:
+            self._cache.pop(key, None)
             return None
-        # ts 是内部元数据，不返回给调用方，
-        # 保证缓存命中的结果与首次逐字节一致。
-        return {k: v for k, v in entry.items() if k != "ts"}
+        ts = entry.get("ts")
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            self._cache.pop(key, None)
+            return None
+        if time.time() - ts > self.cache_days * 86400:
+            self._cache.pop(key, None)
+            return None
+        result = entry.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("llm_text"), str) or not isinstance(result.get("user_text"), str):
+            self._cache.pop(key, None)
+            return None
+        return result
 
-    def _cache_set(self, md5: str, result: dict):
-        # 0 或负数都表示关闭缓存（负数不应写盘，否则读时立刻判过期、纯浪费 I/O）
-        if self.cache_days <= 0 or not md5:
+    @staticmethod
+    def _result_has_content(result: dict) -> bool:
+        text = str((result or {}).get("llm_text") or "")
+        if not text:
+            return False
+        return "各引擎均未返回有效结果" not in text
+
+    async def _cache_set(self, key: str, result: dict, *, had_errors: bool = False):
+        if self.cache_days <= 0 or not key or had_errors:
             return
-        self._cache[md5] = {"ts": int(time.time()), **result}
-        self._save_cache()
+        if not self._result_has_content(result):
+            return
+        self._cache[key] = {"v": _CACHE_VERSION, "ts": int(time.time()), "result": result}
+        await self._save_cache()
 
     async def _rate_limit(self, name: str, min_interval: float, attr: str):
         """引擎限速：锁内计算 gap、sleep、写时间戳，消除 check-then-sleep 竞态。"""
@@ -415,9 +610,13 @@ class ImageSearchPlugin(BasePlugin):
         "请用谷歌搜索验证你的判断。用简体中文简明回答（150字以内），不确定就直说不确定。"
     )
 
-    async def _gemini_lens(self, client: httpx.AsyncClient, img_bytes: bytes, filename: str) -> dict:
+    async def _gemini_lens(self, client: httpx.AsyncClient, img_bytes: bytes, filename: str,
+                           prepared: dict | None = None) -> dict:
+        if prepared is None:
+            prepared = await asyncio.to_thread(self._prepare_for_vision, img_bytes)
+        img_bytes = prepared["bytes"]
+        mime = prepared["mime"]
         b64 = base64.b64encode(img_bytes).decode()
-        mime = "image/png" if filename.lower().endswith(".png") else "image/jpeg"
         body = {
             "contents": [
                 {
@@ -522,36 +721,52 @@ class ImageSearchPlugin(BasePlugin):
         return any(p.lower() in low for p in ImageSearchPlugin._QWEN_REFUSAL_PATTERNS)
 
     @staticmethod
-    def _compress_for_qwen(img_bytes: bytes) -> bytes:
-        """千问图片预压缩：转 RGB、最长边>1024 缩到 1024、存 JPEG(quality=85)，减小上传体积。
-        Pillow 未安装或任何异常都原样返回（identity 返回，调用方据此判断 mime）。"""
+    def _prepare_for_vision(img_bytes: bytes) -> dict:
+        """生成给视觉/图搜模型的图片变体：仅在需要缩图/格式不支持/过大时重编码。
+        返回 {"bytes": bytes, "mime": str, "changed": bool}；Pillow 缺失或异常回退原图。"""
+        mime = _sniff_image_mime(img_bytes) or "application/octet-stream"
         try:
             from PIL import Image as PILImage
         except Exception:
-            return img_bytes
+            return {"bytes": img_bytes, "mime": mime, "changed": False}
         try:
-            img = PILImage.open(io.BytesIO(img_bytes)).convert("RGB")
+            img = PILImage.open(io.BytesIO(img_bytes))
             w, h = img.size
             longest = max(w, h)
+            supported = mime in ("image/jpeg", "image/png")
+            need = (longest > 1024) or (len(img_bytes) > 2 * 1024 * 1024) or (not supported)
+            if not need:
+                return {"bytes": img_bytes, "mime": mime, "changed": False}
+            if getattr(img, "is_animated", False):
+                img.seek(0)
+            img = img.convert("RGB")
             if longest > 1024:
                 ratio = 1024 / longest
                 img = img.resize((max(1, int(w * ratio)), max(1, int(h * ratio))), PILImage.LANCZOS)
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=85)
-            return buf.getvalue()
+            img.save(buf, format="JPEG", quality=88)
+            out = buf.getvalue()
+            if len(out) >= len(img_bytes) and supported and longest <= 1024:
+                # 重编码反而更大且原图已支持：保留原图
+                return {"bytes": img_bytes, "mime": mime, "changed": False}
+            return {"bytes": out, "mime": "image/jpeg", "changed": True}
         except Exception as e:
-            logger.warning(f"[image_search] 千问图片预压缩失败（回退原图）: {type(e).__name__}: {e}")
-            return img_bytes
+            logger.warning(f"[image_search] 图片预压缩失败（回退原图）: {type(e).__name__}: {e}")
+            return {"bytes": img_bytes, "mime": mime, "changed": False}
+
+    @staticmethod
+    def _compress_for_qwen(img_bytes: bytes) -> bytes:
+        """兼容旧调用：返回给视觉模型用的图片字节。"""
+        return ImageSearchPlugin._prepare_for_vision(img_bytes)["bytes"]
 
     async def _qwen_lens(self, client: httpx.AsyncClient, img_bytes: bytes, filename: str,
-                         source_url: str | None = None, budget: float | None = None) -> dict:
+                         source_url: str | None = None, budget: float | None = None,
+                         prepared: dict | None = None) -> dict:
         logger.info(f"[image_search] qwen 入参: filename={filename}, img_bytes={len(img_bytes)}, budget={budget}")
-        # 预压缩减小 base64 体积加快上传；压缩后统一 JPEG，未压缩时按原文件名后缀定 mime
-        compressed = self._compress_for_qwen(img_bytes)
-        if compressed is not img_bytes:
-            img_bytes, mime = compressed, "image/jpeg"
-        else:
-            mime = "image/png" if filename.lower().endswith(".png") else "image/jpeg"
+        if prepared is None:
+            prepared = await asyncio.to_thread(self._prepare_for_vision, img_bytes)
+        img_bytes = prepared["bytes"]
+        mime = prepared["mime"]
         b64 = base64.b64encode(img_bytes).decode()
         region = (self.qwen_region or "beijing").lower()
         model = self.qwen_model.strip().lower()
@@ -973,19 +1188,18 @@ class ImageSearchPlugin(BasePlugin):
     )
 
     async def _deepseek_lens(self, client, img_bytes: bytes, filename: str,
-                             budget: float | None = None) -> dict:
-        """DeepSeek 官方图搜：deepseek-flash 视觉 + deepseek_web_search 服务端图搜。
+                             budget: float | None = None, prepared: dict | None = None) -> dict:
+        """DeepSeek 官方智搜：deepseek-flash 视觉 + deepseek_web_search 服务端图搜。
 
-        DeepSeek 是国内服务，请求走直连 client；图片按千问同款策略预压缩。
+        DeepSeek 是国内服务，请求走直连 client；图片按共享策略预压缩。
         服务端会自动发起图片搜索并在 annotations 里返回引用来源。
         """
         if not self.deepseek_key:
             raise RuntimeError("未配置 DeepSeek API Key")
-        compressed = self._compress_for_qwen(img_bytes)
-        if compressed is not img_bytes:
-            img_bytes, mime = compressed, "image/jpeg"
-        else:
-            mime = "image/png" if filename.lower().endswith(".png") else "image/jpeg"
+        if prepared is None:
+            prepared = await asyncio.to_thread(self._prepare_for_vision, img_bytes)
+        img_bytes = prepared["bytes"]
+        mime = prepared["mime"]
         b64 = base64.b64encode(img_bytes).decode()
         model = (self.deepseek_model or "deepseek-flash").strip()
         body = {
@@ -1076,6 +1290,142 @@ class ImageSearchPlugin(BasePlugin):
             "verified": verified,
         }
 
+# ---------------- 引擎：DeepSeek Search API（官方图搜来源） ----------------
+
+    def _deepseek_search_url(self) -> str:
+        base = str(getattr(self, "deepseek_search_base_url", "") or "").strip().rstrip("/")
+        if not base:
+            base = "https://api.deepseek.com"
+        low = base.lower()
+        if low.endswith("/v1/tools/search") or low.endswith("/tools/search"):
+            return base
+        if low.endswith("/chat/completions"):
+            base = base[: -len("/chat/completions")].rstrip("/")
+            low = base.lower()
+        if low.endswith("/v1"):
+            return base + "/tools/search"
+        return base + "/v1/tools/search"
+
+    async def _deepseek_search(self, client, img_bytes: bytes, filename: str,
+                               budget: float | None = None, prepared: dict | None = None) -> dict:
+        """DeepSeek Search API：POST /v1/tools/search，type=image_to_image。
+
+        只返回结构化网页来源（title/url/snippet/summary/score/site/date），
+        不做模型总结；成文交给 DeepSeek 智搜或主 LLM。
+        """
+        if not self.deepseek_key:
+            raise RuntimeError("未配置 DeepSeek API Key")
+        if prepared is None:
+            prepared = await asyncio.to_thread(self._prepare_for_vision, img_bytes)
+        b64 = base64.b64encode(prepared["bytes"]).decode()
+        try:
+            top_n = max(1, min(10, int(getattr(self, "deepseek_search_top_n", 5) or 5)))
+        except (TypeError, ValueError):
+            top_n = 5
+        count = max(1, min(50, max(10, top_n * 2)))
+        body = {
+            "type": "image_to_image",
+            "image": {"base64": b64},
+            "count": count,
+            "need_content": False,
+        }
+        timeout = float(budget if budget is not None else getattr(self, "deepseek_search_timeout", 20) or 20)
+        headers = {"Authorization": f"Bearer {self.deepseek_key}"}
+        if getattr(self, "deepseek_extra_headers", None):
+            headers.update(self.deepseek_extra_headers)
+        url = self._deepseek_search_url()
+        deadline = time.monotonic() + max(timeout, 1.0)
+        last_err: Exception | None = None
+        attempts = 0
+        resp = None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.3:
+                break
+            attempts += 1
+            try:
+                resp = await client.post(
+                    url,
+                    headers=headers,
+                    json=body,
+                    timeout=httpx.Timeout(
+                        connect=min(10.0, max(1.0, remaining)),
+                        read=max(1.0, remaining),
+                        write=min(30.0, max(1.0, remaining)),
+                        pool=5.0,
+                    ),
+                )
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError, httpx.RemoteProtocolError) as e:
+                last_err = e
+                if attempts >= 2:
+                    raise RuntimeError(f"deepseek_search 网络错误: {type(e).__name__}: {e}")
+                await asyncio.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+                continue
+            if resp.status_code == 200:
+                break
+            err = resp.text[:200]
+            try:
+                err = str((resp.json().get("error") or {}).get("message") or err)
+            except Exception:
+                pass
+            last_err = RuntimeError(f"deepseek_search {resp.status_code}: {err}")
+            retryable = resp.status_code in (408, 429) or resp.status_code >= 500
+            if retryable and attempts < 2 and deadline - time.monotonic() > 1.0:
+                delay = 0.8
+                ra = resp.headers.get("Retry-After")
+                if ra:
+                    try:
+                        delay = max(0.2, min(float(ra), 3.0))
+                    except ValueError:
+                        pass
+                await asyncio.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+                continue
+            if resp.status_code == 400 and "content exists risk" in err.lower():
+                raise RuntimeError("deepseek_search 400: 内容审核未通过（Content Exists Risk）")
+            if resp.status_code == 401:
+                raise RuntimeError("deepseek_search 401: DeepSeek API Key 无效")
+            if resp.status_code == 402:
+                raise RuntimeError("deepseek_search 402: DeepSeek 余额不足")
+            if resp.status_code == 413:
+                raise RuntimeError("deepseek_search 413: 请求体过大")
+            raise last_err
+        if resp is None or resp.status_code != 200:
+            raise RuntimeError(f"deepseek_search 超时或失败: {last_err or 'no response'}")
+        j = resp.json()
+        raw = j.get("results") or []
+        results = []
+        seen = set()
+        for item in raw:
+            url_s = _clean_url(item.get("url") or "")
+            key = _norm_url_key(url_s)
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            img = item.get("image") or {}
+            results.append({
+                "score": float(item.get("rerank_score") or 0),
+                "title": str(item.get("title") or ""),
+                "url": url_s,
+                "snippet": str(item.get("snippet") or ""),
+                "summary": str(item.get("summary") or ""),
+                "site": str(item.get("site_name") or ""),
+                "date": str(item.get("date") or ""),
+                "authority": item.get("authority"),
+                "thumb": str(img.get("thumbnail_url") or img.get("url") or ""),
+            })
+        top_score = max((r["score"] for r in results), default=0.0)
+        logger.info(
+            f"[image_search] deepseek_search: raw={len(raw)} unique={len(results)} "
+            f"top_score={top_score:.2f} top_n={top_n}"
+        )
+        return {
+            "engine": "deepseek_search",
+            "results": results,
+            "raw_count": len(raw),
+            "top_score": top_score,
+        }
+
 # ---------------- 引擎：SauceNAO ----------------
 
     @staticmethod
@@ -1116,7 +1466,7 @@ class ImageSearchPlugin(BasePlugin):
                 for u in (it.get("urls") or ([it.get("url")] if it.get("url") else [])):
                     if u and str(u) not in urls:
                         urls.append(str(u))
-            main["urls"] = urls[:2]
+            main["urls"] = urls[:3]
             main["url"] = urls[0] if urls else ""
             main["merged_count"] = len(items) - 1
             merged.append(main)
@@ -1171,7 +1521,7 @@ class ImageSearchPlugin(BasePlugin):
                     "title": title,
                     "member": str(member),
                     "url": urls[0] if urls else "",
-                    "urls": [str(u) for u in urls[:2]],
+                    "urls": [str(u) for u in urls[:3]],
                     "part": part,
                     "index_id": h.get("index_id"),
                     "source": source,
@@ -1180,8 +1530,9 @@ class ImageSearchPlugin(BasePlugin):
                     "thumb": h.get("thumbnail") or "",
                 }
             )
-        # 前 N 条可能全是没有外链的 H-Manga 条目；若都没有 ext_urls，
-        # 从后续结果补一条带链接的（不挤掉原有条目），保证能给出漫画网址。
+        # 先按相似度降序排序，再截取；否则 API 返回顺序不保证相似度顺序，
+        # 高相似度带链接的结果可能被截掉。
+        results.sort(key=lambda r: -float(r.get("sim") or 0))
         selected = results[: self.max_results]
         if not any(r.get("urls") for r in selected):
             extra = next((r for r in results[self.max_results:] if r.get("urls")), None)
@@ -1269,7 +1620,7 @@ class ImageSearchPlugin(BasePlugin):
                 )
         matches: list[dict] = []
         if not sources:
-            # 4) 无 same 卡片时走相似图 JSON（只有链接没有标题）
+            # 4) 无 same 卡片时走相似图 JSON（Baidu 只给 fromUrl，没有标题；可选抓页面标题）
             first_url = ""
             for card in cards:
                 if card.get("cardName") == "simipic":
@@ -1298,7 +1649,39 @@ class ImageSearchPlugin(BasePlugin):
                     seen.add(m["domain"])
                     uniq.append(m)
                 matches = uniq[: self.max_results]
+        if matches and getattr(self, "baidu_fetch_titles", True):
+            titles = await asyncio.gather(
+                *[self._fetch_page_title(client, m.get("url") or "") for m in matches],
+                return_exceptions=True,
+            )
+            for m, t in zip(matches, titles):
+                m["page_title"] = t if isinstance(t, str) else ""
         return {"engine": "baidu", "guesses": guesses[:3], "sources": sources[: self.max_results], "matches": matches, "page_url": page_url}
+
+    @staticmethod
+    async def _fetch_page_title(client, url: str) -> str:
+        """best-effort 抓取来源页 <title>，失败/通用错误页返回空串。"""
+        u = str(url or "").strip()
+        if not u.startswith(("http://", "https://")):
+            return ""
+        try:
+            r = await client.get(
+                u,
+                headers={"User-Agent": _UA},
+                timeout=httpx.Timeout(connect=2.0, read=3.0, write=2.0, pool=2.0),
+                follow_redirects=True,
+            )
+            if r.status_code != 200:
+                return ""
+            m = re.search(r"<title[^>]*>(.*?)</title>", r.text[:60000], re.S | re.I)
+            if not m:
+                return ""
+            title = re.sub(r"\s+", " ", html.unescape(m.group(1))).strip()
+            if not title or any(g in title for g in _GENERIC_PAGE_TITLES):
+                return ""
+            return _truncate_text(title, 100)
+        except Exception:
+            return ""
 
     @staticmethod
     def _baidu_guesses(cards: list[dict]) -> list[str]:
@@ -1354,25 +1737,37 @@ class ImageSearchPlugin(BasePlugin):
 
     async def _yandex(self, client: httpx.AsyncClient, img_bytes: bytes, filename: str) -> dict:
         await self._rate_limit("yandex", _YANDEX_MIN_INTERVAL, "_yandex_last")
+
+        async def _try_host(host: str):
+            resp = await client.post(
+                f"{host}/images/search?rpt=imageview&cbir_page=sites",
+                data={"prg": 1},
+                files={"upfile": (filename, img_bytes, "image/jpeg")},
+            )
+            resp.raise_for_status()
+            return self._parse_yandex(resp.text, str(resp.url))
+
+        # 两个域名并行，先成功者立即返回，另一个取消（避免 .com 失败后串行等 .ru 浪费时间）
+        tasks = [asyncio.create_task(self._guarded_engine(f"yandex:{h}", _try_host(h), max(float(self.timeout), 15.0))) for h in ("https://yandex.com", "https://yandex.ru")]
         last_err: Exception | None = None
-        result: dict | None = None
-        for host in ("https://yandex.com", "https://yandex.ru"):
-            try:
-                resp = await client.post(
-                    f"{host}/images/search?rpt=imageview&cbir_page=sites",
-                    data={"prg": 1},
-                    files={"upfile": (filename, img_bytes, "image/jpeg")},
-                )
-                resp.raise_for_status()
-                result = self._parse_yandex(resp.text, str(resp.url))
-                break
-            except Exception as e:
-                last_err = e
-                logger.warning(f"[image_search] yandex {host} 失败: {type(e).__name__}: {e}")
-        if result is None:
+        try:
+            pending = set(tasks)
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for t in done:
+                    try:
+                        return t.result()
+                    except Exception as e:
+                        last_err = e
+                        logger.warning(f"[image_search] yandex 尝试失败: {type(e).__name__}: {e}")
             raise RuntimeError(f"yandex 两个域名均失败（最后错误: {type(last_err).__name__}: {last_err}）")
-        # 标题/标签多为俄语等外文，不再翻译（交由 LLM 自行翻译理解）
-        return result
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            if any(not t.done() for t in tasks):
+                with contextlib.suppress(BaseException):
+                    await asyncio.gather(*tasks, return_exceptions=True)
 
     @staticmethod
     def _parse_yandex(page: str, serp_url: str) -> dict:
@@ -1480,30 +1875,160 @@ class ImageSearchPlugin(BasePlugin):
 
     # ---------------- 搜索核心 ----------------
 
-    async def _image_bytes(self, image: Image) -> tuple[bytes, str]:
-        # URL 型图片优先绕开系统代理直连下载（qpic 等国内地址经海外代理会 TLS 失败）
-        if getattr(image, "image_type", None) == "url" and image.image:
+    # ---------------- 图片读取 / 缓存键 / 引擎编排 ----------------
+
+    @staticmethod
+    def _image_url(image) -> str:
+        v = getattr(image, "image", None)
+        if isinstance(v, str) and v.startswith(("http://", "https://")):
+            return v
+        v = getattr(image, "file", None)
+        if isinstance(v, str) and getattr(image, "file_type", None) == "url" and v.startswith(("http://", "https://")):
+            return v
+        return ""
+
+    def _resolve_safe_file_path(self, file_path: str):
+        raw = str(file_path or "").strip()
+        if not raw:
+            return None, ""
+        try:
+            root = Path(get_data_path()).resolve()
+        except Exception:
+            root = Path.cwd().resolve()
+        candidates = []
+        p = Path(raw)
+        if p.is_absolute():
+            candidates.append(p)
+        else:
+            if raw.startswith(("data/", "data\\")):
+                candidates.append(root / raw[5:])
+            if raw.startswith("~"):
+                try:
+                    candidates.append(Path(raw).expanduser())
+                except Exception:
+                    pass
+            candidates.append(Path.cwd() / raw)
+            candidates.append(root / raw)
+        seen = set()
+        last_err = ""
+        for c in candidates:
             try:
-                async with httpx.AsyncClient(
-                    trust_env=False,
-                    timeout=httpx.Timeout(15.0),
-                    follow_redirects=True,
-                    headers={"User-Agent": _UA},
-                ) as direct:
-                    r = await direct.get(image.image)
-                    r.raise_for_status()
-                    name = image.image.split("?")[0].rstrip("/").split("/")[-1] or "image.jpg"
-                    if "." not in name:
-                        name += ".jpg"
-                    return r.content, name
+                if not c.exists() or not c.is_file():
+                    continue
+                rc = c.resolve()
+                if rc in seen:
+                    continue
+                seen.add(rc)
+                st = rc.stat()
+                if not stat.S_ISREG(st.st_mode):
+                    last_err = "不是普通文件"
+                    continue
+                if st.st_size <= 0:
+                    last_err = "图片文件为空"
+                    continue
+                if st.st_size > _MAX_IMAGE_BYTES:
+                    last_err = f"图片文件过大（>{_MAX_IMAGE_BYTES // (1024 * 1024)}MB）"
+                    continue
+                with open(rc, "rb") as f:
+                    head = f.read(32)
+                if not _sniff_image_mime(head):
+                    last_err = "文件不是支持的图片格式（JPEG/PNG/GIF/WebP/BMP）"
+                    continue
+                return rc, ""
+            except Exception:
+                continue
+        return None, last_err or f"找不到图片文件或不是支持的图片: {file_path}"
+
+    async def _download_image_direct(self, url: str) -> bytes:
+        if not str(url or "").startswith(("http://", "https://")):
+            raise RuntimeError("invalid image url")
+        async with httpx.AsyncClient(
+            trust_env=False,
+            timeout=httpx.Timeout(connect=10.0, read=15.0, write=10.0, pool=5.0),
+            follow_redirects=True,
+            headers={"User-Agent": _UA},
+        ) as direct:
+            async with direct.stream("GET", url) as r:
+                r.raise_for_status()
+                ct = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+                if ct in ("text/html", "application/json", "text/plain"):
+                    raise RuntimeError(f"not an image (content-type={ct})")
+                chunks = []
+                total = 0
+                async for chunk in r.aiter_bytes():
+                    total += len(chunk)
+                    if total > _MAX_IMAGE_BYTES:
+                        raise RuntimeError(f"图片过大（>{_MAX_IMAGE_BYTES // (1024 * 1024)}MB）")
+                    chunks.append(chunk)
+                return b"".join(chunks)
+
+    async def _load_image(self, image) -> dict:
+        """统一取图：URL 直连一次/回退 to_path；本地读取；返回 bytes/filename/md5/mime。"""
+        url = self._image_url(image)
+        name = ""
+        data = None
+        if url:
+            name = url.split("?")[0].rstrip("/").split("/")[-1] or "image.jpg"
+            if "." not in name:
+                name += ".jpg"
+            try:
+                data = await self._download_image_direct(url)
+                if data is not None and not _sniff_image_mime(data):
+                    logger.warning("[image_search] 直连下载返回的不是有效图片，回退 to_path")
+                    data = None
             except Exception as e:
                 logger.warning(f"[image_search] 直连下载图片失败，回退 to_path: {type(e).__name__}: {e}")
+                data = None
+            if data is None:
+                try:
+                    path = await image.to_path()
+                    p = Path(path)
+                    data = await asyncio.to_thread(p.read_bytes)
+                    if p.name:
+                        name = p.name
+                except Exception as e:
+                    raise RuntimeError(f"图片下载失败({type(e).__name__})，可能是原图链接已过期，请重新发图再试") from e
+        else:
+            try:
+                path = await image.to_path()
+                p = Path(path)
+                st = p.stat()
+                if st.st_size > _MAX_IMAGE_BYTES:
+                    raise RuntimeError(f"图片过大（>{_MAX_IMAGE_BYTES // (1024 * 1024)}MB）")
+                data = await asyncio.to_thread(p.read_bytes)
+                name = p.name
+            except RuntimeError:
+                raise
+            except Exception as e:
+                raise RuntimeError(f"图片读取失败({type(e).__name__})：{e}") from e
+        if not data:
+            raise RuntimeError("图片为空")
+        if len(data) > _MAX_IMAGE_BYTES:
+            raise RuntimeError(f"图片过大（>{_MAX_IMAGE_BYTES // (1024 * 1024)}MB）")
+        mime = _sniff_image_mime(data)
+        if not mime:
+            raise RuntimeError("不是有效图片（仅支持 JPEG/PNG/GIF/WebP/BMP）")
+        return {
+            "bytes": data,
+            "filename": name or "image.jpg",
+            "md5": hashlib.md5(data).hexdigest(),
+            "mime": mime,
+        }
+
+    async def _image_bytes(self, image) -> tuple[bytes, str]:
+        loaded = await self._load_image(image)
+        return loaded["bytes"], loaded["filename"]
+
+    async def _load_image_with_deadline(self, image, deadline: float | None) -> dict:
+        if deadline is None:
+            return await self._load_image(image)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.2:
+            raise RuntimeError("图片下载超时（工具预算已用尽）")
         try:
-            path = await image.to_path()
-        except Exception as e:
-            raise RuntimeError(f"图片下载失败({type(e).__name__})，可能是原图链接已过期，请重新发图再试") from e
-        p = Path(path)
-        return p.read_bytes(), p.name
+            return await asyncio.wait_for(self._load_image(image), timeout=remaining)
+        except asyncio.TimeoutError as e:
+            raise RuntimeError("图片下载超时（工具预算已用尽）") from e
 
     async def _run_serpapi(self, client, upload_client, img_bytes: bytes, filename: str,
                           source_url: str | None) -> dict:
@@ -1514,8 +2039,192 @@ class ImageSearchPlugin(BasePlugin):
         url = source_url or await self._upload_litterbox(upload_client, img_bytes, filename)
         return await self._lens_serpapi(client, url)
 
+    def _url_md5_get(self, url: str) -> str:
+        if not url:
+            return ""
+        item = self._url_md5.get(url)
+        if not item:
+            return ""
+        md5, ts = item
+        if time.time() - ts > _URL_MD5_TTL:
+            self._url_md5.pop(url, None)
+            return ""
+        return md5
+
+    def _url_md5_set(self, url: str, md5: str):
+        if not url or not md5:
+            return
+        self._url_md5[url] = (md5, time.time())
+        if len(self._url_md5) > _MAX_URL_MD5:
+            oldest = sorted(self._url_md5.items(), key=lambda kv: kv[1][1])
+            for k, _ in oldest[: len(self._url_md5) - _MAX_URL_MD5]:
+                self._url_md5.pop(k, None)
+
+    def _config_fingerprint(self) -> str:
+        payload = {
+            "v": _CACHE_VERSION,
+            "plugin": _PLUGIN_VERSION,
+            "max_results": self.max_results,
+            "enable_min_sim": self.enable_min_sim,
+            "min_similarity": self.min_similarity,
+            "timeout": self.timeout,
+            "fast_engines_first": self.fast_engines_first,
+            "saucenao": bool(self.enable_saucenao and self.saucenao_key),
+            "saucenao_merge_versions": self.saucenao_merge_versions,
+            "iqdb": bool(self.enable_iqdb),
+            "iqdb_in_tool": self.iqdb_in_tool,
+            "tracemoe": bool(self.enable_tracemoe),
+            "tracemoe_in_image_search": self.tracemoe_in_image_search,
+            "baidu": bool(self.enable_baidu),
+            "baidu_fetch_titles": self.baidu_fetch_titles,
+            "yandex": bool(self.enable_yandex),
+            "gemini": bool(self.enable_gemini and self.gemini_key),
+            "gemini_model": self.gemini_model,
+            "qwen": bool(self.enable_qwen and self.qwen_key),
+            "qwen_model": self.qwen_model,
+            "qwen_region": self.qwen_region,
+            "qwen_image_search": self.enable_qwen_image_search,
+            "qwen_web_search": self.enable_qwen_web_search,
+            "qwen_timeout": self.qwen_timeout,
+            "deepseek": bool(self.enable_deepseek and self.deepseek_key),
+            "deepseek_model": self.deepseek_model,
+            "deepseek_base_url": self.deepseek_base_url,
+            "deepseek_timeout": self.deepseek_timeout,
+            "deepseek_require_search": self.deepseek_require_search,
+            "deepseek_extra_headers": self.deepseek_extra_headers,
+            "deepseek_extra_body": self.deepseek_extra_body,
+            "deepseek_search": bool(self.enable_deepseek_search and self.deepseek_key),
+            "deepseek_search_base_url": self.deepseek_search_base_url,
+            "deepseek_search_timeout": self.deepseek_search_timeout,
+            "deepseek_search_top_n": self.deepseek_search_top_n,
+            "deepseek_search_in_tool": self.deepseek_search_in_tool,
+            "serpapi": bool(self.enable_serpapi and self.serpapi_key),
+        }
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+    def _make_cache_key(self, md5: str, only: set[str] | None, channel: str) -> str:
+        if not md5:
+            return ""
+        parts = [md5]
+        if only:
+            parts.append("o:" + ",".join(sorted(str(x) for x in only)))
+        skipped = []
+        if channel == "tool":
+            if not self.enable_qwen_in_tool:
+                skipped.append("noqwen")
+            if not self.deepseek_in_tool:
+                skipped.append("nodeepseek")
+            if not self.deepseek_search_in_tool:
+                skipped.append("nodeepsearch")
+            if not self.iqdb_in_tool:
+                skipped.append("noiqdb")
+        if skipped:
+            parts.append("s:" + ",".join(skipped))
+        parts.append("v:" + self._config_fingerprint())
+        return "|".join(parts)
+
+    def _all_engine_names(self) -> set[str]:
+        names = set()
+        if self.enable_saucenao and self.saucenao_key:
+            names.add("saucenao")
+        if self.enable_iqdb:
+            names.add("iqdb")
+        if self.enable_tracemoe:
+            names.add("tracemoe")
+        if self.enable_gemini and self.gemini_key:
+            names.add("gemini")
+        if self.enable_baidu:
+            names.add("baidu")
+        if self.enable_yandex:
+            names.add("yandex")
+        if self.enable_qwen and self.qwen_key:
+            names.add("qwen")
+        if self.enable_deepseek and self.deepseek_key:
+            names.add("deepseek")
+        if self.enable_deepseek_search and self.deepseek_key:
+            names.add("deepseek_search")
+        if self.enable_serpapi and self.serpapi_key:
+            names.add("serpapi")
+        return names
+
+    def _tool_budget(self) -> float:
+        budget = float(getattr(self, "tool_search_budget", 45) or 45)
+        try:
+            cfg = getattr(self.ctx, "config", None)
+            if cfg is not None and hasattr(cfg, "get_config"):
+                t = cfg.get_config("bot_config.agent.tool_call_timeout", None)
+                if t is not None:
+                    t = float(t)
+                    if t > 0:
+                        budget = min(budget, max(5.0, t - 5.0))
+        except Exception:
+            pass
+        return max(5.0, min(budget, 55.0))
+
+    @staticmethod
+    def _has_decisive_hit(results: dict) -> bool:
+        ss = results.get("deepseek_search")
+        if isinstance(ss, dict) and (ss.get("results") or []):
+            if max((float(r.get("score") or 0) for r in ss["results"]), default=0.0) >= 2.0:
+                return True
+        sau = results.get("saucenao")
+        if isinstance(sau, dict) and (sau.get("results") or []):
+            if max((float(r.get("sim") or 0) for r in sau["results"]), default=0.0) >= 60.0:
+                return True
+        tm = results.get("tracemoe")
+        if isinstance(tm, dict) and (tm.get("results") or []):
+            if max((float(r.get("sim") or 0) for r in tm["results"]), default=0.0) >= 90.0:
+                return True
+        return False
+
+    async def _guarded_engine(self, name: str, coro, cap: float):
+        return await asyncio.wait_for(coro, timeout=max(0.5, cap))
+
+    async def _run_engine_tasks(self, tasks: dict[str, asyncio.Task], deadline: float | None) -> dict:
+        if not tasks:
+            return {}
+        pending = set(tasks.values())
+        done: set[asyncio.Task] = set()
+        timed_out: set[asyncio.Task] = set()
+        try:
+            if deadline is None:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.ALL_COMPLETED)
+            else:
+                done, pending = await asyncio.wait(
+                    pending,
+                    timeout=max(0.0, deadline - time.monotonic()),
+                    return_when=asyncio.ALL_COMPLETED,
+                )
+                timed_out = set(pending)
+        finally:
+            still = [t for t in tasks.values() if not t.done()]
+            for t in still:
+                t.cancel()
+            if still:
+                with contextlib.suppress(BaseException):
+                    await asyncio.gather(*still, return_exceptions=True)
+        results = {}
+        for name, t in tasks.items():
+            if t in done and not t.cancelled():
+                try:
+                    results[name] = t.result()
+                except BaseException as e:
+                    if isinstance(e, asyncio.CancelledError):
+                        results[name] = RuntimeError("CancelledError: 搜索已取消")
+                    else:
+                        results[name] = RuntimeError(f"{type(e).__name__}: {e}")
+            elif t in timed_out:
+                results[name] = RuntimeError("TimeoutError: 搜索超时")
+            else:
+                results[name] = RuntimeError("CancelledError: 搜索已取消")
+        for name, res in results.items():
+            if isinstance(res, Exception):
+                logger.warning(f"[image_search] 引擎 {name} 失败: {res}")
+        return results
+
     def _engine_status(self) -> list[str]:
-        """各引擎启用状态（用于结果展示与调试）。"""
+        """各引擎启用状态（日志/调试用；不再塞进主 LLM 输出）。"""
         st = []
         st.append("SauceNAO: " + ("启用" if (self.enable_saucenao and self.saucenao_key) else "未启用" + ("(缺key)" if self.enable_saucenao else "")))
         st.append("IQDB: " + ("启用" if self.enable_iqdb else "未启用"))
@@ -1524,129 +2233,159 @@ class ImageSearchPlugin(BasePlugin):
         st.append("百度识图: " + ("启用" if self.enable_baidu else "未启用"))
         st.append("Yandex识图: " + ("启用" if self.enable_yandex else "未启用"))
         st.append("千问图搜图: " + ("启用" if (self.enable_qwen and self.qwen_key) else "未启用" + ("(缺key)" if self.enable_qwen else "")))
-        st.append("DeepSeek图搜: " + ("启用" if (self.enable_deepseek and self.deepseek_key) else "未启用" + ("(缺key)" if self.enable_deepseek else "")))
+        st.append("DeepSeek智搜: " + ("启用" if (self.enable_deepseek and self.deepseek_key) else "未启用" + ("(缺key)" if self.enable_deepseek else "")))
+        st.append("DeepSeek 图搜: " + ("启用" if (self.enable_deepseek_search and self.deepseek_key) else "未启用" + ("(缺key)" if self.enable_deepseek_search else "")))
         st.append("GoogleLens(SerpApi): " + ("启用" if (self.enable_serpapi and self.serpapi_key) else "未启用" + ("(缺key)" if self.enable_serpapi else "")))
         return st
 
-    async def _do_search(self, image: Image, only: set[str] | None = None, channel: str = "tool") -> dict:
-        """返回 {llm_text, user_text, thumb}；带 md5 缓存。only=限定引擎子集（如 {'tracemoe'}）。
-        channel: "tool"(LLM 工具，受 60s 框架超时约束，追求 <20s) / "command"(命令直达，无超时约束)。
-        千问图搜图(约10-30s)按次收费，工具通道默认不跑（enable_qwen_in_tool 可开）。"""
-        md5 = None
-        # 只有开启结果缓存时才计算 md5：URL 型图片的 hash_image() 需要完整下载一次，
-        # 缓存关闭时算了也用不上，等于白白多下载一次（速度损耗）。
-        if self.cache_days:
-            try:
-                md5 = await image.hash_image()
-            except Exception:
-                pass
+    async def _do_search(self, image, only: set[str] | None = None, channel: str = "tool",
+                         _loaded: dict | None = None) -> dict:
+        """返回 {llm_text, user_text, thumb}；带配置指纹缓存。
+        channel: "tool"(LLM 工具，受框架超时约束) / "command"(命令直达，两阶段由调用方编排)。
+        """
+        started = time.monotonic()
+        deadline = started + self._tool_budget() if channel == "tool" else None
+
+        loaded = _loaded
         cache_key = ""
-        if md5:
-            cache_key = md5 + ("|" + ",".join(sorted(only)) if only else "")
-            # 工具通道默认跳过千问/DeepSeek，命令通道会跑：两者结果不同，缓存键必须区分，
-            # 否则工具通道先缓存后，命令通道会命中并永远看不到完整结果。
-            skipped = []
-            if channel == "tool" and not self.enable_qwen_in_tool:
-                skipped.append("noqwen")
-            if channel == "tool" and not self.deepseek_in_tool:
-                skipped.append("nodeepseek")
-            if channel == "tool" and not self.iqdb_in_tool:
-                skipped.append("noiqdb")
-            if skipped:
-                cache_key += "|" + ",".join(skipped)
-        if cache_key:
+        if self.cache_days > 0:
+            url = self._image_url(image)
+            memo = self._url_md5_get(url) if url else ""
+            if memo:
+                key = self._make_cache_key(memo, only, channel)
+                cached = self._cache_get(key)
+                if cached:
+                    return cached
+            if loaded is None:
+                loaded = await self._load_image_with_deadline(image, deadline)
+            md5 = loaded["md5"]
+            if url:
+                self._url_md5_set(url, md5)
+            cache_key = self._make_cache_key(md5, only, channel)
             cached = self._cache_get(cache_key)
             if cached:
                 return cached
+        else:
+            if loaded is None:
+                loaded = await self._load_image_with_deadline(image, deadline)
 
-        img_bytes, filename = await self._image_bytes(image)
-        source_url = image.image if image.image and (image.image.startswith("http://") or image.image.startswith("https://")) else None
+        img_bytes = loaded["bytes"]
+        filename = loaded["filename"]
+        source_url = self._image_url(image) or None
 
-        # 网络分流：海外引擎（Gemini/SauceNAO/IQDB/trace.moe/Yandex/GoogleLens）走代理，
-        # 国内引擎（千问/百度）默认直连（domestic_direct），避免系统代理绕行海外导致超时/断连。
+        # 网络分流：海外引擎走代理，国内引擎（千问/百度/DeepSeek）默认直连
         proxy_url = (self.proxy or "").strip() or None
         common = dict(timeout=httpx.Timeout(self.timeout), follow_redirects=True, headers={"User-Agent": _UA})
-        # 海外 client：显式代理或回退环境变量
         proxy_kwargs = dict(common, trust_env=False, proxy=proxy_url) if proxy_url else dict(common, trust_env=True)
-        # 国内直连 client：永不走代理
         direct_kwargs = dict(common, trust_env=False)
+
         async with httpx.AsyncClient(**proxy_kwargs) as client, httpx.AsyncClient(**direct_kwargs) as direct_client:
             def want(n: str) -> bool:
                 return only is None or n in only
 
-            # 引擎分流：国内引擎（千问/百度）默认走直连 client，其余引擎仍用海外 client
+            def eligible(n: str) -> bool:
+                if n == "saucenao":
+                    return want(n) and self.enable_saucenao and bool(self.saucenao_key)
+                if n == "iqdb":
+                    return want(n) and self.enable_iqdb and (channel != "tool" or self.iqdb_in_tool)
+                if n == "tracemoe":
+                    return want(n) and self.enable_tracemoe and (only is not None or self.tracemoe_in_image_search)
+                if n == "gemini":
+                    return want(n) and self.enable_gemini and bool(self.gemini_key)
+                if n == "baidu":
+                    return want(n) and self.enable_baidu
+                if n == "yandex":
+                    return want(n) and self.enable_yandex
+                if n == "qwen":
+                    return want(n) and self.enable_qwen and bool(self.qwen_key) and (channel != "tool" or self.enable_qwen_in_tool)
+                if n == "deepseek":
+                    return want(n) and self.enable_deepseek and bool(self.deepseek_key) and (channel != "tool" or self.deepseek_in_tool)
+                if n == "deepseek_search":
+                    return want(n) and self.enable_deepseek_search and bool(self.deepseek_key) and (channel != "tool" or self.deepseek_search_in_tool)
+                if n == "serpapi":
+                    return want(n) and self.enable_serpapi and bool(self.serpapi_key)
+                return False
+
             baidu_client = direct_client if self.domestic_direct else client
             qwen_client = direct_client if self.domestic_direct else client
+            deepseek_client = direct_client if self.domestic_direct else client
 
-            tasks: dict[str, asyncio.Task] = {}
-            if want("saucenao") and self.enable_saucenao and self.saucenao_key:
-                tasks["saucenao"] = asyncio.create_task(self._saucenao(client, img_bytes, filename))
-            if want("iqdb") and self.enable_iqdb:
-                # IQDB 服务端反爬、首次常 45–130s：工具通道默认不跑，命令通道照跑
-                if channel != "tool" or self.iqdb_in_tool:
-                    tasks["iqdb"] = asyncio.create_task(self._iqdb(client, img_bytes, filename))
-            # trace.moe 只对番剧截图有效（官方称 <90% 基本为错误结果）：
-            # only 显式包含（搜番命令/工具）时总是跑；only is None（搜图/工具）时默认不跑
-            if want("tracemoe") and self.enable_tracemoe and (only is not None or self.tracemoe_in_image_search):
-                tasks["tracemoe"] = asyncio.create_task(self._tracemoe(client, img_bytes, filename))
-            if want("gemini") and self.enable_gemini and self.gemini_key:
-                tasks["gemini"] = asyncio.create_task(self._gemini_lens(client, img_bytes, filename))
-            if want("baidu") and self.enable_baidu:
-                tasks["baidu"] = asyncio.create_task(self._baidu(baidu_client, img_bytes, filename))
-            if want("yandex") and self.enable_yandex:
-                tasks["yandex"] = asyncio.create_task(self._yandex(client, img_bytes, filename))
-            if want("qwen") and self.enable_qwen and self.qwen_key:
-                # 工具通道默认跳过千问（慢且按次收费），保证 <20s 返回；命令通道或显式开启才跑。
-                # 工具通道受框架 60s 工具超时约束，时限钳到 50s
-                if channel != "tool" or self.enable_qwen_in_tool:
-                    budget = float(self.qwen_timeout) if channel != "tool" else min(float(self.qwen_timeout), 50.0)
-                    tasks["qwen"] = asyncio.create_task(
-                        self._qwen_lens(qwen_client, img_bytes, filename, source_url, budget)
-                    )
-            if want("deepseek") and self.enable_deepseek and self.deepseek_key:
-                # DeepSeek 是国内服务，走直连 client；工具通道默认不跑（含联网图搜，较慢且计费）
-                if channel != "tool" or self.deepseek_in_tool:
-                    budget = (float(self.deepseek_timeout) if channel != "tool"
-                              else min(float(self.deepseek_timeout), 50.0))
-                    tasks["deepseek"] = asyncio.create_task(
-                        self._deepseek_lens(direct_client, img_bytes, filename, budget)
-                    )
-            if want("serpapi") and self.enable_serpapi and self.serpapi_key:
-                tasks["serpapi"] = asyncio.create_task(
-                    self._run_serpapi(client, direct_client, img_bytes, filename, source_url)
-                )
+            prepared = None
+            if any(eligible(n) for n in ("qwen", "deepseek", "deepseek_search", "gemini")):
+                prepared = await asyncio.to_thread(self._prepare_for_vision, img_bytes)
 
-            if not tasks:
+            def cap_for(n: str) -> float:
+                if n == "deepseek":
+                    base = float(self.deepseek_timeout)
+                    if channel == "tool":
+                        base = min(base, 50.0)
+                elif n == "deepseek_search":
+                    base = float(self.deepseek_search_timeout)
+                elif n == "qwen":
+                    base = float(self.qwen_timeout)
+                    if channel == "tool":
+                        base = min(base, 50.0)
+                else:
+                    base = float(self.timeout)
+                if deadline is not None:
+                    base = min(base, max(0.5, deadline - time.monotonic()))
+                return max(0.5, base)
+
+            def make_tasks(names: list[str]) -> dict[str, asyncio.Task]:
+                ts: dict[str, asyncio.Task] = {}
+                for n in names:
+                    if not eligible(n):
+                        continue
+                    cap = cap_for(n)
+                    if n == "saucenao":
+                        coro = self._saucenao(client, img_bytes, filename)
+                    elif n == "iqdb":
+                        coro = self._iqdb(client, img_bytes, filename)
+                    elif n == "tracemoe":
+                        coro = self._tracemoe(client, img_bytes, filename)
+                    elif n == "gemini":
+                        coro = self._gemini_lens(client, img_bytes, filename, prepared=prepared)
+                    elif n == "baidu":
+                        coro = self._baidu(baidu_client, img_bytes, filename)
+                    elif n == "yandex":
+                        coro = self._yandex(client, img_bytes, filename)
+                    elif n == "qwen":
+                        coro = self._qwen_lens(qwen_client, img_bytes, filename, source_url, cap, prepared=prepared)
+                    elif n == "deepseek":
+                        coro = self._deepseek_lens(deepseek_client, img_bytes, filename, cap, prepared=prepared)
+                    elif n == "deepseek_search":
+                        coro = self._deepseek_search(deepseek_client, img_bytes, filename, cap, prepared=prepared)
+                    elif n == "serpapi":
+                        coro = self._run_serpapi(client, direct_client, img_bytes, filename, source_url)
+                    else:
+                        continue
+                    ts[n] = asyncio.create_task(self._guarded_engine(n, coro, cap))
+                return ts
+
+            all_names = ["saucenao", "iqdb", "tracemoe", "gemini", "baidu", "yandex", "qwen", "deepseek", "deepseek_search", "serpapi"]
+            results: dict[str, dict | Exception] = {}
+            if self.fast_engines_first and channel == "tool" and only is None:
+                fast_names = [n for n in all_names if n in ("saucenao", "tracemoe", "gemini", "baidu", "deepseek", "deepseek_search", "serpapi")]
+                fast_tasks = make_tasks(fast_names)
+                if fast_tasks:
+                    results.update(await self._run_engine_tasks(fast_tasks, deadline))
+                if not self._has_decisive_hit(results):
+                    slow_names = [n for n in all_names if n in ("yandex", "qwen", "iqdb")]
+                    slow_tasks = make_tasks(slow_names)
+                    if slow_tasks:
+                        results.update(await self._run_engine_tasks(slow_tasks, deadline))
+            else:
+                tasks = make_tasks(all_names)
+                results = await self._run_engine_tasks(tasks, deadline)
+
+            if not results:
                 return {
                     "llm_text": "以图搜图不可用：所有引擎都未启用或未配置 key（请在插件配置中填写 SauceNAO key）。",
                     "user_text": "⚠️ 以图搜图暂不可用：还没有配置任何搜索引擎，请联系管理员配置 SauceNAO key（saucenao.com 免费注册）。",
                     "thumb": "",
                 }
 
-            results: dict[str, dict | Exception] = {}
-            try:
-                gathered = await asyncio.gather(*tasks.values(), return_exceptions=True)
-                for name, res in zip(tasks.keys(), gathered):
-                    if isinstance(res, Exception):
-                        # 包一层，避免 TimeoutException 等 str(e) 为空导致日志/结果无信息
-                        results[name] = RuntimeError(f"{type(res).__name__}: {res}")
-                        logger.warning(f"[image_search] 引擎 {name} 失败: {type(res).__name__}: {res}")
-                    else:
-                        results[name] = res
-            finally:
-                # 框架工具超时取消本协程时，后台任务还在用已关闭的 client 跑
-                # （"Cannot send a request, as the client has been closed" / Task exception was never retrieved），
-                # 必须取消并回收所有未完成任务
-                pending = [t for t in tasks.values() if not t.done()]
-                for t in pending:
-                    t.cancel()
-                if pending:
-                    try:
-                        await asyncio.gather(*pending, return_exceptions=True)
-                    except BaseException:
-                        pass
-
-        # 相似度阈值过滤（低于阈值的结果不返回不显示）
+        # 相似度阈值过滤（仅作用于传统相似度引擎；不改 Search API 原始 score）
         if self.enable_min_sim and self.min_similarity > 0:
             th = float(self.min_similarity)
             sau = results.get("saucenao")
@@ -1663,7 +2402,6 @@ class ImageSearchPlugin(BasePlugin):
                 tm["filtered_out"] = len(tm["results"]) - len(kept)
                 tm["results"] = kept
 
-        # 工具通道跳过千问时在结果里留标记，让主 LLM 知道不是引擎故障
         if (channel == "tool" and not self.enable_qwen_in_tool
                 and self.enable_qwen and self.qwen_key
                 and (only is None or "qwen" in only)):
@@ -1686,11 +2424,15 @@ class ImageSearchPlugin(BasePlugin):
                     thumb = bd["sources"][0].get("thumb", "")
                 elif bd.get("matches"):
                     thumb = bd["matches"][0].get("thumb", "")
+        if not thumb:
+            ss = results.get("deepseek_search")
+            if isinstance(ss, dict) and ss.get("results"):
+                thumb = ss["results"][0].get("thumb", "")
 
         out = {"llm_text": llm_text, "user_text": user_text, "thumb": thumb}
-        # 空结果不缓存（避免一次失败被缓存 7 天）
-        if cache_key and "未返回有效结果" not in llm_text and "未解析到具体条目" not in llm_text:
-            self._cache_set(cache_key, out)
+        if cache_key:
+            had_errors = any(isinstance(v, Exception) for v in results.values())
+            await self._cache_set(cache_key, out, had_errors=had_errors)
         return out
 
     # ---------------- 命令结果发送（合并转发 / 普通消息） ----------------
@@ -1753,8 +2495,26 @@ class ImageSearchPlugin(BasePlugin):
             return await client.send_action(action, params, timeout=self.forward_timeout)
         return await client.send_action(action, params)
 
-    async def _send_qq_forward(self, event: KiraMessageEvent, blocks: list[str], thumb: str) -> bool:
+    async def _send_chain(self, sid: str, chain: MessageChain):
+        """统一发送入口：3.5.x 优先 ctx.send_message_chain，老核心回退 message_processor。"""
+        sender = getattr(self.ctx, "send_message_chain", None)
+        if callable(sender):
+            return await sender(sid, chain)
+        mp = getattr(self.ctx, "message_processor", None)
+        return await mp.send_message_chain(sid, chain)
+
+    @staticmethod
+    def _is_timeout_error(e: Exception) -> bool:
+        if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+            return True
+        name = type(e).__name__.lower()
+        msg = str(e).lower()
+        return "timeout" in name or "超时" in msg or "timed out" in msg
+
+    async def _send_qq_forward(self, event: KiraMessageEvent, blocks: list[str], thumb: str,
+                               outcome: dict | None = None) -> bool:
         """用 NapCat 节点接口发合并转发（对齐 deepwiki 的可用格式）。返回是否成功。"""
+        self._forward_uncertain = False
         adapter = self.ctx.adapter_mgr.get_adapter(event.adapter.name)
         if adapter is None:
             return False
@@ -1782,13 +2542,23 @@ class ImageSearchPlugin(BasePlugin):
                 )
             return nodes
 
-        sid_parts = event.session.sid.split(":", 2)
-        is_group = len(sid_parts) == 3 and sid_parts[1] == "gm"
-        try:
-            target = int(sid_parts[2]) if len(sid_parts) == 3 and sid_parts[2].isdigit() else int(sid_parts[-1])
-        except (ValueError, IndexError) as e:
-            logger.warning(f"[image_search] 合并转发目标ID转换失败(sid={event.session.sid}): {e}")
-            return False
+        session = event.session
+        is_group = False
+        target = 0
+        if getattr(session, "session_type", None) in ("gm", "dm") and getattr(session, "peer_id", None) is not None:
+            is_group = session.session_type == "gm"
+            try:
+                target = int(str(session.peer_id))
+            except (TypeError, ValueError):
+                pass
+        if not target:
+            sid_parts = str(getattr(session, "sid", "")).split(":", 2)
+            is_group = len(sid_parts) == 3 and sid_parts[1] == "gm"
+            try:
+                target = int(sid_parts[2]) if len(sid_parts) == 3 and sid_parts[2].isdigit() else int(sid_parts[-1])
+            except (ValueError, IndexError) as e:
+                logger.warning(f"[image_search] 合并转发目标ID转换失败(sid={getattr(session, 'sid', '')}): {e}")
+                return False
         if is_group:
             actions = ["send_group_forward_msg", "send_forward_msg"]
             params_base = {"group_id": target}
@@ -1809,6 +2579,13 @@ class ImageSearchPlugin(BasePlugin):
                 except Exception as e:
                     last_err = e
                     logger.warning(f"[image_search] 转发尝试 fmt{fmt} {action} 失败: {e}")
+                    if self._is_timeout_error(e):
+                        # 超时=不确定是否已送达；NapCat 不撤销已受理请求，换 action/fmt 重试会多张卡片
+                        self._forward_uncertain = True
+                        if outcome is not None:
+                            outcome["uncertain"] = True
+                        logger.warning("[image_search] 合并转发超时（可能已送达），停止重试，交由上层决定是否兜底")
+                        return False
         if last_err:
             logger.warning(f"[image_search] 合并转发全部失败: {last_err}")
         return False
@@ -1821,9 +2598,14 @@ class ImageSearchPlugin(BasePlugin):
         # 合并转发是 QQ 系（NapCat/OneBot）专有能力：先做能力探测，
         # 非 QQ 平台/官方 API 适配器直接走普通消息，保证全平台可用。
         if self.send_forward and self._supports_qq_forward(event.adapter):
+            self._forward_uncertain = False
+            outcome = {"uncertain": False}
             try:
                 blocks = self._split_blocks(text)
-                if await self._send_qq_forward(event, blocks, thumb):
+                if await self._send_qq_forward(event, blocks, thumb, outcome=outcome):
+                    return
+                if outcome.get("uncertain") and not bool(getattr(self, "forward_timeout_fallback", True)):
+                    logger.warning("[image_search] 合并转发超时且关闭兜底，跳过纯文本重发以避免重复")
                     return
             except Exception as e:
                 logger.warning(f"[image_search] 合并转发异常，降级普通消息: {e}")
@@ -1859,145 +2641,202 @@ class ImageSearchPlugin(BasePlugin):
             if thumb and i == 0:
                 elements.append(Image(thumb))
             try:
-                await self.ctx.message_processor.send_message_chain(sid, MessageChain(elements))
+                await self._send_chain(sid, MessageChain(elements))
             except Exception as e:
                 # 缩略图 URL 失效不应该让整条文字结果一起丢掉
                 if thumb and i == 0:
                     logger.warning(f"[image_search] 带缩略图发送失败，回退纯文本: {type(e).__name__}: {e}")
-                    await self.ctx.message_processor.send_message_chain(
-                        sid, MessageChain([Text(chunk)])
-                    )
+                    await self._send_chain(sid, MessageChain([Text(chunk)]))
                 else:
                     raise
 
     @staticmethod
-    def _sau_conf(sim: float) -> str:
-        if sim >= 80:
-            return ""
-        if sim >= 60:
-            return "(中置信)"
-        return "(低置信,仅供参考)"
+    def _dedupe_urls(items, limit: int | None = None):
+        seen = set()
+        out = []
+        for it in items:
+            url = ""
+            if isinstance(it, dict):
+                url = it.get("url") or ""
+            elif isinstance(it, (list, tuple)) and len(it) >= 2:
+                url = it[1] or ""
+            key = _norm_url_key(url)
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            out.append(it)
+            if limit and len(out) >= limit:
+                break
+        return out
 
     def _format_llm(self, results: dict[str, dict | Exception]) -> str:
-        lines = ["以图搜图结果（真实网页标注信息，可信度高于图片caption）:"]
-        links: list[str] = []
+        lines = ["以图搜图结果（真实网页；score 0-3 为搜索相关性分数；以下仅为线索，请结合多引擎与来源判断）："]
         has_any = False
 
-        # 优先级：文字结论（千问/Gemini/百度有标题的）→ 番剧 → 百分比匹配（SauceNAO/IQDB）
-        # 放在前面是因为这些是 LLM 最应该参考的判断
+        ssr = results.get("deepseek_search")
+        sres = []
+        if isinstance(ssr, dict):
+            try:
+                top_n = max(1, min(10, int(getattr(self, "deepseek_search_top_n", 5) or 5)))
+            except (TypeError, ValueError):
+                top_n = 5
+            sres = (ssr.get("results") or [])[:top_n]
+        search_keys = {_norm_url_key(r.get("url") or "") for r in sres if r.get("url")}
+
+        # 千问图搜图
         qw = results.get("qwen")
         if isinstance(qw, dict) and (qw.get("text") or qw.get("image_matches")):
             has_any = True
-            qwtext = qw.get("text") or ""
-            if len(qwtext) > 450:
-                qwtext = qwtext[:450] + "…"
+            qwtext = _truncate_text(qw.get("text") or "", 450)
             if qwtext:
                 lines.append(f"[千问图搜图] {qwtext}")
+            seen_q = set()
             for title, url in (qw.get("image_matches") or [])[: self.max_results]:
-                if title:
-                    lines.append(f"[千问图搜图] 相似图网页标题:「{title}」")
-                if url:
-                    links.append(url)
+                cu = _clean_url(url)
+                if cu and _norm_url_key(cu) in seen_q:
+                    continue
+                if cu:
+                    seen_q.add(_norm_url_key(cu))
+                if title or cu:
+                    lines.append(f"  相似图: 「{_truncate_text(title, 80)}」 {cu}".rstrip())
             for title, url in (qw.get("sources") or [])[: self.max_results]:
-                links.append(url)
+                cu = _clean_url(url)
+                if cu and _norm_url_key(cu) in seen_q:
+                    continue
+                if cu:
+                    seen_q.add(_norm_url_key(cu))
+                if title or cu:
+                    lines.append(f"  来源: 「{_truncate_text(title, 80)}」 {cu}".rstrip())
         elif isinstance(qw, Exception):
             lines.append(f"[千问图搜图] 查询失败: {qw}")
         if results.get("qwen_skipped"):
-            lines.append("[千问图搜图] 本次未运行（LLM 工具通道默认关闭千问以保证响应速度，并非故障）")
+            lines.append("[千问图搜图] 本次未运行（LLM 工具通道默认关闭千问）")
 
+        # DeepSeek 智搜（模型联网搜索 + 成文）
         dsr = results.get("deepseek")
         if isinstance(dsr, dict) and dsr.get("text"):
             has_any = True
-            dtext = dsr["text"]
-            if len(dtext) > 450:
-                dtext = dtext[:450] + "…"
-            lines.append(f"[DeepSeek图搜] {dtext}")
+            lines.append(f"[DeepSeek 智搜] {_truncate_text(dsr['text'], 420)}")
             if not dsr.get("verified", True):
-                lines.append("（未使用在线搜图，可能不准确，仅供参考）")
-            for title, url in (dsr.get("sources") or [])[: self.max_results]:
-                links.append(url)
-            for title, image_url in (dsr.get("images") or [])[:2]:
-                links.append(image_url)
+                lines.append("（未使用在线搜图，仅供参考）")
+            srcs = []
+            for title, url in (dsr.get("sources") or []):
+                cu = _clean_url(url)
+                if cu:
+                    srcs.append({"title": title or cu, "url": cu})
+            for src in self._dedupe_urls(srcs):
+                if _norm_url_key(src["url"]) in search_keys:
+                    continue
+                lines.append(f"  来源: {_truncate_text(src['title'], 60)} — {src['url']}")
+                break
         elif isinstance(dsr, Exception):
-            lines.append(f"[DeepSeek图搜] 查询失败: {dsr}")
+            lines.append(f"[DeepSeek 智搜] 查询失败: {dsr}")
 
+        # 新 DeepSeek 图搜（Search API 原始来源）
+        if isinstance(ssr, dict):
+            if sres:
+                has_any = True
+                lines.append(f"[DeepSeek 图搜] {len(sres)}条（score 0-3）:")
+                for i, r in enumerate(sres, 1):
+                    score = float(r.get("score") or 0)
+                    meta = " ".join(x for x in [str(r.get("site") or "").strip(), str(r.get("date") or "")[:10].strip()] if x)
+                    line = f"{i}) [{score:.2f}] {_truncate_text(r.get('title'), 120)}"
+                    if meta:
+                        line += f" — {meta}"
+                    if r.get("url"):
+                        line += f" {r['url']}"
+                    lines.append(line)
+                    if i <= 2 and (r.get("snippet") or r.get("summary")):
+                        lines.append("   摘要: " + _truncate_text(r.get("snippet") or r.get("summary"), 140))
+            else:
+                lines.append("[DeepSeek 图搜] 无结果")
+        elif isinstance(ssr, Exception):
+            lines.append(f"[DeepSeek 图搜] 查询失败: {ssr}")
+
+        # Gemini
         gem = results.get("gemini")
         if isinstance(gem, dict) and gem.get("text"):
             has_any = True
-            gtext = gem["text"]
-            if len(gtext) > 350:
-                gtext = gtext[:350] + "…"
-            lines.append(f"[Gemini谷歌AI搜索] {gtext}")
-            for title, url in (gem.get("sources") or [])[: self.max_results]:
-                links.append(url)
+            lines.append(f"[Gemini谷歌AI搜索] {_truncate_text(gem['text'], 350)}")
+            for title, url in self._dedupe_urls(gem.get("sources") or [], self.max_results):
+                cu = _clean_url(url)
+                if cu:
+                    lines.append(f"  来源: 「{_truncate_text(title, 60)}」 {cu}".rstrip())
         elif isinstance(gem, Exception):
             lines.append(f"[Gemini谷歌AI搜索] 查询失败: {gem}")
 
+        # 百度识图
         bd = results.get("baidu")
         if isinstance(bd, dict):
-            for g in (bd.get("guesses") or [])[:3]:
+            if bd.get("guesses"):
                 has_any = True
-                lines.append(
-                    f"[百度识图] 识图猜测图中主体是:「{g}」"
-                    "（这是识图引擎的实体猜测，名字通常较准但作品归属可能张冠李戴，请把名字和作品拆开看待）"
-                )
-            bd_sources, _bd_seen = [], set()
-            for s in bd.get("sources") or []:
-                key = (s.get("url") or "", (s.get("title") or "").strip())
-                if key in _bd_seen:
-                    continue
-                _bd_seen.add(key)
-                bd_sources.append(s)
-            for s in bd_sources[: self.max_results]:
+                for g in (bd.get("guesses") or [])[:3]:
+                    lines.append(f"[百度识图] 猜测: 「{g}」")
+            srcs = []
+            for s_ in bd.get("sources") or []:
+                if s_.get("title") or s_.get("url"):
+                    srcs.append({
+                        "title": s_.get("title") or s_.get("website") or s_.get("url") or "",
+                        "url": _clean_url(s_.get("url") or ""),
+                        "website": s_.get("website") or "",
+                        "abstract": s_.get("abstract") or "",
+                    })
+            for s_ in self._dedupe_urls(srcs)[: self.max_results]:
                 has_any = True
-                seg = f"[百度识图] 来源页标题:「{s['title']}」"
-                if s["website"]:
-                    seg += f" ({s['website']})"
-                if s.get("abstract"):
-                    seg += f" 摘要:{str(s['abstract'])[:80]}"
+                seg = f"[百度识图] 来源: 「{_truncate_text(s_['title'], 80)}」"
+                if s_.get("website"):
+                    seg += f" ({s_['website']})"
+                if s_.get("url"):
+                    seg += f" {s_['url']}"
+                if s_.get("abstract"):
+                    seg += f" 摘要: {_truncate_text(s_['abstract'], 100)}"
                 lines.append(seg)
-                if s["url"]:
-                    links.append(s["url"])
-            for m in (bd.get("matches") or [])[: self.max_results]:
-                has_any = True
-                lines.append(f"[百度识图] 相似图出现于 {m['domain']} 的页面")
-                links.append(m["url"])
-            if not (bd.get("sources")) and not (bd.get("matches")):
-                lines.append("[百度识图] 未找到该图的来源页或相似图")
+            if not srcs:
+                mats = []
+                for m in bd.get("matches") or []:
+                    if m.get("url"):
+                        mats.append({
+                            "title": m.get("page_title") or "",
+                            "url": _clean_url(m.get("url") or ""),
+                        })
+                mats = self._dedupe_urls(mats)[: self.max_results]
+                if mats:
+                    has_any = True
+                    lines.append("[百度识图] 相似图:")
+                    for m in mats:
+                        if m.get("title"):
+                            lines.append(f"· 「{_truncate_text(m['title'], 80)}」 — {m['url']}")
+                        else:
+                            lines.append(f"· {m['url']}")
+                elif not bd.get("guesses"):
+                    lines.append("[百度识图] 未找到该图的来源页或相似图")
         elif isinstance(bd, Exception):
             lines.append(f"[百度识图] 查询失败: {bd}")
 
+        # Yandex
         yx = results.get("yandex")
         if isinstance(yx, dict):
-            tags = yx.get("tags") or []
-            # 站点列表在前（包含此图的网页是可靠证据），tags 放最后（AI 猜测，仅作旁证）
-            yx_sites, _yx_seen = [], set()
-            for s in yx.get("sites") or []:
-                title = s.get("title") or ""
-                if not title:
-                    continue
-                key = title.strip().lower()
-                if key in _yx_seen:
-                    continue
-                _yx_seen.add(key)
-                yx_sites.append(s)
-            for s in yx_sites[: self.max_results]:
-                title = s.get("title") or ""
+            sites = []
+            for s_ in yx.get("sites") or []:
+                if s_.get("title"):
+                    sites.append({
+                        "title": s_["title"],
+                        "url": _clean_url(s_.get("url") or ""),
+                        "domain": s_.get("domain") or "",
+                    })
+            for s_ in self._dedupe_urls(sites)[: self.max_results]:
                 has_any = True
-                seg = f"[Yandex识图] 包含此图的网页:「{title}」"
-                if s.get("domain"):
-                    seg += f"({s['domain']})"
-                lines.append(seg)
-                if s.get("url"):
-                    links.append(s["url"])
+                meta = f" ({s_['domain']})" if s_.get("domain") else ""
+                lines.append(f"[Yandex] 「{_truncate_text(s_['title'], 90)}」{meta} {s_['url']}".rstrip())
+            tags = yx.get("tags") or []
             if tags:
                 has_any = True
-                lines.append(f"[Yandex识图] 图片内容标签（AI 猜测，可能认错角色，仅作旁证）: 「{'、'.join(tags[:8])}」")
-            if tags or yx.get("sites"):
-                lines.append("[Yandex识图] 以上标题/标签多为俄语等外文，未翻译，请自行翻译理解，并结合其他引擎结果交叉印证")
+                lines.append("[Yandex] 标签（仅供旁证）: " + "、".join(str(t) for t in tags[:8]))
         elif isinstance(yx, Exception):
-            lines.append(f"[Yandex识图] 查询失败: {yx}")
+            lines.append(f"[Yandex] 查询失败: {yx}")
 
+        # SerpApi Google Lens
         sp = results.get("serpapi")
         if isinstance(sp, dict):
             for kg in sp.get("knowledge") or []:
@@ -2005,71 +2844,77 @@ class ImageSearchPlugin(BasePlugin):
                 lines.append(f"[Google Lens] 识别为: {kg}")
             for title, url in (sp.get("matches") or [])[: self.max_results]:
                 has_any = True
-                lines.append(f"[Google Lens] 相似页面: {title}")
-                links.append(url)
+                lines.append(f"[Google Lens] 相似页面: {_truncate_text(title, 90)} {_clean_url(url)}".rstrip())
         elif isinstance(sp, Exception):
             lines.append(f"[Google Lens] 查询失败: {sp}")
 
+        # trace.moe
         tm = results.get("tracemoe")
         if isinstance(tm, dict):
             for r in tm.get("results") or []:
                 has_any = True
+                sim = float(r.get("sim") or 0)
                 ep = f" 第{r['episode']}集" if r.get("episode") else ""
-                note = "（疑似，仅供参考）" if r.get("uncertain") else ""
                 cn = f"（{r['title_cn']}）" if r.get("title_cn") else ""
                 ts = ""
                 if r.get("from") is not None:
                     sec = int(r["from"])
                     ts = f" 时间 {sec // 60:02d}:{sec % 60:02d}"
-                lines.append(
-                    f"[trace.moe] 动画截图出自《{r['title']}》{cn}{ep} "
-                    f"(相似度{r['sim']}%){ts}{note}"
-                )
+                extra = f" {_clean_url(r['site_url'])}" if r.get("site_url") else ""
+                lines.append(f"[trace.moe] 动画截图出自《{r.get('title') or ''}》{cn}{ep} (相似度{sim:g}%){ts}{extra}")
         elif isinstance(tm, Exception):
             lines.append(f"[trace.moe] 查询失败: {tm}")
 
+        # SauceNAO
         sau = results.get("saucenao")
         if isinstance(sau, dict):
-            for r in sau.get("results") or []:
+            rs = sorted((sau.get("results") or []), key=lambda x: -float(x.get("sim") or 0))
+            if rs:
                 has_any = True
-                seg = f"[SauceNAO] 相似度{r['sim']:.0f}%"
-                if r["characters"]:
-                    seg += f" 角色:{r['characters']}"
-                if r["material"]:
-                    seg += f" 作品:《{r['material']}》"
-                if r["title"]:
-                    seg += f" 「{r['title']}」"
-                if r["member"]:
-                    seg += f" 画师:{r['member']}"
-                if r["source"]:
-                    seg += f" 条目:{r['source']}"
-                if r.get("part"):
-                    seg += f" 章节:{r['part']}"
-                if r.get("merged_count"):
-                    seg += f"（同作品另有 {r['merged_count']} 个章节版本）"
-                lines.append(seg)
-                if r["url"]:
-                    links.append(r["url"])
-                for u in (r.get("urls") or [])[1:]:
-                    links.append(u)
-            if not (sau.get("results")):
-                raw_count = sau.get("raw_count", 0)
-                top = sau.get("top_sim", 0)
-                if raw_count and self.enable_min_sim and top < self.min_similarity:
-                    lines.append(f"[SauceNAO] 有{raw_count}条匹配但最高仅{top:.0f}%，低于显示阈值{self.min_similarity}%")
+                display = rs[: self.max_results + 1]
+                top = max(float(r.get("sim") or 0) for r in display)
+                lines.append(f"[SauceNAO] {len(display)}条（最高 {top:.0f}%）:")
+                for r in display:
+                    sim = float(r.get("sim") or 0)
+                    title = str(r.get("title") or "")
+                    seg = f"· {sim:.0f}% 「{_truncate_text(title, 80)}」"
+                    if r.get("member"):
+                        seg += f" 画师: {_truncate_text(r['member'], 36)}"
+                    if r.get("characters"):
+                        seg += f" 角色: {_truncate_text(r['characters'], 40)}"
+                    if r.get("material"):
+                        seg += f" 作品: {_truncate_text(r['material'], 40)}"
+                    source = str(r.get("source") or "").strip()
+                    if source and source.lower() not in title.lower():
+                        seg += f" 条目: {_truncate_text(source, 40)}"
+                    if r.get("part"):
+                        seg += f" 章节: {_truncate_text(r['part'], 30)}"
+                    if r.get("merged_count"):
+                        seg += f"（同作品另有{r['merged_count']}个版本）"
+                    urls = [ _clean_url(u) for u in (r.get("urls") or ([r.get("url")] if r.get("url") else [])) if u ]
+                    urls = list(dict.fromkeys(u for u in urls if u))[:3]
+                    if urls:
+                        seg += " " + " | ".join(urls)
+                    lines.append(seg)
+            else:
+                raw_count = int(sau.get("raw_count") or 0)
+                top_sim = float(sau.get("top_sim") or 0)
+                if raw_count and self.enable_min_sim and top_sim < float(self.min_similarity):
+                    lines.append(f"[SauceNAO] 有{raw_count}条结果，均低于显示阈值{self.min_similarity}%")
                 elif raw_count:
-                    lines.append(f"[SauceNAO] 有{raw_count}条低置信匹配（最高{top:.0f}%），图中可能不是其库收录的插画")
+                    lines.append(f"[SauceNAO] 无匹配（raw={raw_count}）")
                 else:
-                    lines.append("[SauceNAO] 无匹配（图中可能不是插画，或被大幅裁剪/加工）")
+                    lines.append("[SauceNAO] 无匹配")
         elif isinstance(sau, Exception):
             lines.append(f"[SauceNAO] 查询失败: {sau}")
 
+        # IQDB
         iq = results.get("iqdb")
         if isinstance(iq, dict):
             for r in (iq.get("matches") or [])[: self.max_results]:
                 has_any = True
-                lines.append(f"[IQDB] {r['site']} 图库匹配度{r['sim']:.0f}%")
-                links.append(r["url"])
+                sim = float(r.get("sim") or 0)
+                lines.append(f"[IQDB] {r.get('site') or ''} 图库匹配度{sim:.0f}% {_clean_url(r.get('url') or '')}".rstrip())
             if not (iq.get("matches")) and iq.get("filtered_out"):
                 lines.append(f"[IQDB] 匹配度均低于阈值{self.min_similarity}%，未显示")
         elif isinstance(iq, Exception):
@@ -2077,117 +2922,92 @@ class ImageSearchPlugin(BasePlugin):
 
         if not has_any:
             lines.append("各引擎均未返回有效结果（可能不是动漫图，或图片太模糊/被裁剪过）。")
-        lines.append("(引擎状态: " + "; ".join(self._engine_status()) + ")")
-        if links:
-            uniq = list(dict.fromkeys(links))[:6]
-            lines.append(
-                "请综合以上各引擎结果回答用户：外文（俄语/日语/英语）标题自行翻译理解，"
-                "多引擎交叉一致的结论最可信；引擎间结论冲突时说明分歧并给出你判断最可能的答案，"
-                "都不确定就直说不确定。不要主动罗列链接；"
-                "若用户需要来源链接，可从备查链接提供: " + " , ".join(uniq)
-            )
-        else:
-            lines.append(
-                "请综合以上各引擎结果回答用户：外文标题自行翻译理解，多引擎交叉印证，"
-                "冲突时给出最可能的判断，不确定就直说不确定。"
-            )
+        lines.append("以上仅为搜索线索，请结合来源内容与多引擎交叉判断；不确定就直说，不要编造。")
         return "\n".join(lines)
 
     def _format_user(self, results: dict[str, dict | Exception]) -> str:
         lines = ["🔍 以图搜图结果："]
 
-        sau = results.get("saucenao")
-        if isinstance(sau, dict) and sau.get("results"):
-            lines.append("【SauceNAO】")
-            for r in sau["results"]:
-                seg = f"· {r['sim']:.0f}%{self._sau_conf(r['sim'])}"
-                if r["characters"]:
-                    seg += f" 角色:{r['characters']}"
-                if r["material"]:
-                    seg += f" 《{r['material']}》"
-                if r["title"]:
-                    seg += f" 「{r['title']}」"
-                if r["member"]:
-                    seg += f" 画师:{r['member']}"
-                if r["source"]:
-                    seg += f"\n  条目:{r['source']}"
-                if r.get("part"):
-                    seg += f" 章节:{r['part']}"
-                if r.get("merged_count"):
-                    seg += f"（同作品另有 {r['merged_count']} 个章节版本）"
-                lines.append(seg)
-                if r["url"]:
-                    lines.append(f"  {r['url']}")
-                for u in (r.get("urls") or [])[1:]:
-                    lines.append(f"  {u}")
-
-        iq = results.get("iqdb")
-        if isinstance(iq, dict) and iq.get("matches"):
-            lines.append("【IQDB 匹配】")
-            for r in iq["matches"][: self.max_results]:
-                lines.append(f"· {r['site']} {r['sim']:.0f}%\n  {r['url']}")
-
-        tm = results.get("tracemoe")
-        if isinstance(tm, dict) and tm.get("results"):
-            for r in tm["results"]:
-                ep = f" 第{r['episode']}集" if r.get("episode") else ""
-                note = "（疑似，仅供参考）" if r.get("uncertain") else ""
-                cn = f"（{r['title_cn']}）" if r.get("title_cn") else ""
-                ts = ""
-                if r.get("from") is not None:
-                    sec = int(r["from"])
-                    ts = f" {sec // 60:02d}:{sec % 60:02d}"
-                lines.append(f"【番剧截图】《{r['title']}》{cn}{ep} ({r['sim']}%){ts}{note}")
-
-        sp = results.get("serpapi")
-        if isinstance(sp, dict):
-            for kg in sp.get("knowledge") or []:
-                lines.append(f"【Google】可能是：{kg}")
-            for title, url in (sp.get("matches") or [])[: self.max_results]:
-                lines.append(f"· {title}\n  {url}")
-        elif isinstance(sp, Exception):
-            lines.append("【Google Lens】查询失败")
-
-        gem = results.get("gemini")
-        if isinstance(gem, dict) and gem.get("text"):
-            gtext = gem["text"]
-            if len(gtext) > 500:
-                gtext = gtext[:500] + "…"
-            lines.append(f"【谷歌AI搜索】{gtext}")
-            for title, url in (gem.get("sources") or [])[: self.max_results]:
-                lines.append(f"  {title}: {url}")
+        ssr = results.get("deepseek_search")
+        sres = []
+        if isinstance(ssr, dict):
+            try:
+                top_n = max(1, min(10, int(getattr(self, "deepseek_search_top_n", 5) or 5)))
+            except (TypeError, ValueError):
+                top_n = 5
+            sres = (ssr.get("results") or [])[:top_n]
+        search_keys = {_norm_url_key(r.get("url") or "") for r in sres if r.get("url")}
 
         qw = results.get("qwen")
         if isinstance(qw, dict) and (qw.get("text") or qw.get("image_matches")):
-            qwtext = qw.get("text") or ""
-            if len(qwtext) > 500:
-                qwtext = qwtext[:500] + "…"
-            if qwtext:
-                lines.append(f"【千问图搜图】{qwtext}")
+            text = _truncate_text(qw.get("text") or "", 500)
+            if text:
+                lines.append(f"【千问图搜图】{text}")
             for title, url in (qw.get("image_matches") or [])[: self.max_results]:
+                seg = "· 相似图"
                 if title:
-                    lines.append(f"· 相似图:「{title}」")
-                    if url:
-                        lines.append(f"  {url}")
+                    seg += f":「{_truncate_text(title, 80)}」"
+                if url:
+                    seg += f"\n  {_clean_url(url)}"
+                lines.append(seg)
             for title, url in (qw.get("sources") or [])[: self.max_results]:
-                lines.append(f"  {title}: {url}")
+                if title or url:
+                    lines.append(f"  {_truncate_text(title, 60)}: {_clean_url(url)}".rstrip())
         elif isinstance(qw, Exception):
             lines.append(f"【千问图搜图】查询失败: {qw}")
 
         dsr = results.get("deepseek")
         if isinstance(dsr, dict) and dsr.get("text"):
-            dtext = dsr["text"]
-            if len(dtext) > 500:
-                dtext = dtext[:500] + "…"
-            lines.append(f"【DeepSeek图搜】{dtext}")
+            lines.append(f"【DeepSeek 智搜】{_truncate_text(dsr['text'], 500)}")
             if not dsr.get("verified", True):
-                lines.append("（未使用在线搜图，可能不准确，仅供参考）")
-            for title, url in (dsr.get("sources") or [])[: self.max_results]:
-                lines.append(f"  {title}: {url}")
-            for title, image_url in (dsr.get("images") or [])[:2]:
-                lines.append(f"  [图搜图片] {title}: {image_url}")
+                lines.append("（未使用在线搜图，仅供参考）")
+            srcs = []
+            for title, url in (dsr.get("sources") or []):
+                cu = _clean_url(url)
+                if cu:
+                    srcs.append({"title": title or cu, "url": cu})
+            shown = 0
+            for src in self._dedupe_urls(srcs):
+                if _norm_url_key(src["url"]) in search_keys:
+                    continue
+                lines.append(f"  {_truncate_text(src['title'], 60)}: {src['url']}")
+                shown += 1
+                if shown >= 3:
+                    break
+            for title, img_url in (dsr.get("images") or [])[:2]:
+                cu = _clean_url(img_url)
+                if cu:
+                    lines.append(f"  [图搜图片] {_truncate_text(title, 40)}: {cu}")
         elif isinstance(dsr, Exception):
-            lines.append(f"【DeepSeek图搜】查询失败: {dsr}")
+            lines.append(f"【DeepSeek 智搜】查询失败: {dsr}")
+
+        if isinstance(ssr, dict):
+            if sres:
+                lines.append(f"【DeepSeek 图搜】{len(sres)}条（score 0-3）:")
+                for i, r in enumerate(sres, 1):
+                    seg = f"· [{float(r.get('score') or 0):.2f}] {_truncate_text(r.get('title'), 100)}"
+                    meta = " ".join(x for x in [str(r.get("site") or "").strip(), str(r.get("date") or "")[:10].strip()] if x)
+                    if meta:
+                        seg += f" — {meta}"
+                    lines.append(seg)
+                    if r.get("url"):
+                        lines.append(f"  {r['url']}")
+                    if i <= 2 and (r.get("snippet") or r.get("summary")):
+                        lines.append(f"  摘要: {_truncate_text(r.get('snippet') or r.get('summary'), 120)}")
+            else:
+                lines.append("【DeepSeek 图搜】无结果")
+        elif isinstance(ssr, Exception):
+            lines.append(f"【DeepSeek 图搜】查询失败: {ssr}")
+
+        gem = results.get("gemini")
+        if isinstance(gem, dict) and gem.get("text"):
+            lines.append(f"【谷歌AI搜索】{_truncate_text(gem['text'], 500)}")
+            for title, url in (gem.get("sources") or [])[: self.max_results]:
+                cu = _clean_url(url)
+                if cu:
+                    lines.append(f"  {_truncate_text(title, 60)}: {cu}".rstrip())
+        elif isinstance(gem, Exception):
+            lines.append("【谷歌AI搜索】查询失败")
 
         bd = results.get("baidu")
         if isinstance(bd, dict):
@@ -2195,33 +3015,98 @@ class ImageSearchPlugin(BasePlugin):
                 lines.append("【百度识图】猜测：" + "、".join(f"「{g}」" for g in bd["guesses"][:3]))
             if bd.get("sources"):
                 lines.append("【百度识图】")
-                for s in bd["sources"][: self.max_results]:
-                    seg = f"·「{s['title']}」"
-                    if s["website"]:
-                        seg += f" — {s['website']}"
+                for s_ in (bd.get("sources") or [])[: self.max_results]:
+                    seg = f"· 「{_truncate_text(s_.get('title'), 80)}」"
+                    if s_.get("website"):
+                        seg += f" — {s_['website']}"
+                    if s_.get("abstract"):
+                        seg += f"\n  摘要: {_truncate_text(s_.get('abstract'), 100)}"
+                    if s_.get("url"):
+                        seg += f"\n  {_clean_url(s_['url'])}"
                     lines.append(seg)
-                    if s["url"]:
-                        lines.append(f"  {s['url']}")
             elif bd.get("matches"):
-                lines.append("【百度识图】")
-                for m in bd["matches"][: self.max_results]:
-                    lines.append(f"· 相似图来源({m['domain']})\n  {m['url']}")
+                lines.append("【百度识图】相似图:")
+                for m in (bd.get("matches") or [])[: self.max_results]:
+                    cu = _clean_url(m.get("url") or "")
+                    if not cu:
+                        continue
+                    if m.get("page_title"):
+                        lines.append(f"· 「{_truncate_text(m['page_title'], 80)}」 — {cu}")
+                    else:
+                        lines.append(f"· {cu}")
 
         yx = results.get("yandex")
         if isinstance(yx, dict):
             tags = yx.get("tags") or []
-            sites = [s for s in (yx.get("sites") or []) if s.get("title")][: self.max_results]
+            sites = [s_ for s_ in (yx.get("sites") or []) if s_.get("title")][: self.max_results]
             if tags or sites:
                 lines.append("【Yandex识图】")
-                for s in sites:
-                    seg = f"·「{s.get('title')}」"
-                    if s.get("domain"):
-                        seg += f" — {s['domain']}"
+                for s_ in sites:
+                    seg = f"· 「{_truncate_text(s_.get('title'), 90)}」"
+                    if s_.get("domain"):
+                        seg += f" — {s_['domain']}"
+                    if s_.get("url"):
+                        seg += f"\n  {_clean_url(s_['url'])}"
                     lines.append(seg)
-                    if s.get("url"):
-                        lines.append(f"  {s['url']}")
                 if tags:
-                    lines.append("· 标签（仅供参考）：" + "、".join(tags[:8]))
+                    lines.append("· 标签（仅供旁证）：" + "、".join(str(t) for t in tags[:8]))
+
+        sp = results.get("serpapi")
+        if isinstance(sp, dict):
+            for kg in sp.get("knowledge") or []:
+                lines.append(f"【Google】可能是：{kg}")
+            for title, url in (sp.get("matches") or [])[: self.max_results]:
+                lines.append(f"· {_truncate_text(title, 90)}\n  {_clean_url(url)}")
+        elif isinstance(sp, Exception):
+            lines.append("【Google Lens】查询失败")
+
+        tm = results.get("tracemoe")
+        if isinstance(tm, dict) and tm.get("results"):
+            for r in tm["results"]:
+                sim = float(r.get("sim") or 0)
+                ep = f" 第{r['episode']}集" if r.get("episode") else ""
+                cn = f"（{r['title_cn']}）" if r.get("title_cn") else ""
+                ts = ""
+                if r.get("from") is not None:
+                    sec = int(r["from"])
+                    ts = f" {sec // 60:02d}:{sec % 60:02d}"
+                lines.append(f"【番剧截图】《{r.get('title') or ''}》{cn}{ep} ({sim:g}%){ts}")
+
+        sau = results.get("saucenao")
+        if isinstance(sau, dict) and sau.get("results"):
+            lines.append("【SauceNAO】")
+            rs = sorted(sau["results"], key=lambda x: -float(x.get("sim") or 0))
+            for r in rs[: self.max_results + 1]:
+                sim = float(r.get("sim") or 0)
+                title = str(r.get("title") or "")
+                seg = f"· {sim:.0f}% 「{_truncate_text(title, 80)}」"
+                if r.get("member"):
+                    seg += f" 画师:{_truncate_text(r['member'], 36)}"
+                if r.get("characters"):
+                    seg += f" 角色:{_truncate_text(r['characters'], 40)}"
+                if r.get("material"):
+                    seg += f" 作品:《{_truncate_text(r['material'], 40)}》"
+                source = str(r.get("source") or "").strip()
+                if source and source.lower() not in title.lower():
+                    seg += f" 条目:{_truncate_text(source, 40)}"
+                if r.get("part"):
+                    seg += f" 章节:{_truncate_text(r['part'], 30)}"
+                if r.get("merged_count"):
+                    seg += f"（同作品另有{r['merged_count']}个版本）"
+                lines.append(seg)
+                urls = [ _clean_url(u) for u in (r.get("urls") or ([r.get("url")] if r.get("url") else [])) if u ]
+                urls = list(dict.fromkeys(u for u in urls if u))[:3]
+                for u in urls:
+                    lines.append(f"  {u}")
+        elif isinstance(sau, Exception):
+            lines.append(f"【SauceNAO】查询失败: {sau}")
+
+        iq = results.get("iqdb")
+        if isinstance(iq, dict) and iq.get("matches"):
+            lines.append("【IQDB 匹配】")
+            for r in iq["matches"][: self.max_results]:
+                sim = float(r.get("sim") or 0)
+                lines.append(f"· {r.get('site') or ''} {sim:.0f}%\n  {_clean_url(r.get('url') or '')}")
 
         if len(lines) == 1:
             lines.append("没有搜到有效结果，可以换更清晰的图试试。")
@@ -2230,17 +3115,17 @@ class ImageSearchPlugin(BasePlugin):
     # ---------------- 图片来源解析 ----------------
 
     @staticmethod
-    def _images_in_chain(chain) -> list[Image]:
+    def _images_in_chain(chain) -> list:
         if not chain:
             return []
-        imgs = [e for e in chain if isinstance(e, Image)]
+        imgs = [e for e in chain if _is_image_element(e)]
         for e in chain:
             if isinstance(e, Reply) and getattr(e, "chain", None):
-                imgs.extend(x for x in e.chain if isinstance(x, Image))
+                imgs.extend(x for x in e.chain if _is_image_element(x))
         return imgs
 
     def _record_recent(self, sid: str, chain):
-        imgs = [e for e in chain if isinstance(e, Image)] if chain else []
+        imgs = self._images_in_chain(chain) if chain else []
         if not imgs:
             return
         now = time.time()
@@ -2252,13 +3137,15 @@ class ImageSearchPlugin(BasePlugin):
         for k in [k for k, v in self._recent.items() if not v or now - v[-1][0] >= _RECENT_TTL]:
             self._recent.pop(k, None)
 
-    def _recent_image(self, sid: str) -> Image | None:
+    def _recent_image(self, sid: str):
         now = time.time()
-        lst = [(t, img) for t, img in self._recent.get(sid, []) if now - t < _RECENT_TTL]
-        if lst:
-            self._recent[sid] = lst
-        else:
-            self._recent.pop(sid, None)
+        for k in list(self._recent.keys()):
+            lst_k = [(t, img) for t, img in self._recent.get(k, []) if now - t < _RECENT_TTL]
+            if lst_k:
+                self._recent[k] = lst_k
+            else:
+                self._recent.pop(k, None)
+        lst = self._recent.get(sid, [])
         return lst[-1][1] if lst else None
 
     # ---------------- 命令直达通道（0 token） ----------------
@@ -2275,6 +3162,84 @@ class ImageSearchPlugin(BasePlugin):
         if text == word:
             return True
         return text.startswith(word) and text[len(word):len(word) + 1].isspace()
+
+    def _spawn(self, coro):
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+
+        def _done(t):
+            self._bg_tasks.discard(t)
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None:
+                logger.error(f"[image_search] 后台任务异常: {type(exc).__name__}: {exc}")
+
+        task.add_done_callback(_done)
+        return task
+
+    async def _send_error_text(self, sid: str, text: str):
+        try:
+            await self._send_chain(sid, MessageChain([Text(text)]))
+        except Exception as e:
+            logger.warning(f"[image_search] 发送错误提示失败: {type(e).__name__}: {e}")
+
+    def _command_stages(self, only: set[str] | None) -> list[set[str]]:
+        if only is not None:
+            return [set(only)]
+        all_e = self._all_engine_names()
+        if not self.tracemoe_in_image_search:
+            all_e.discard("tracemoe")
+        fast = [e for e in ("saucenao", "tracemoe", "gemini", "baidu", "deepseek", "deepseek_search", "serpapi") if e in all_e]
+        slow = [e for e in ("yandex", "qwen", "iqdb") if e in all_e]
+        stages = []
+        if fast:
+            stages.append(set(fast))
+        if slow:
+            stages.append(set(slow))
+        return stages or [set()]
+
+    async def _run_command_search(self, event: KiraMessageEvent, image, only: set[str] | None):
+        sid = event.session.sid
+        try:
+            async with self._bg_sem:
+                stages = self._command_stages(only)
+                loaded = None
+                need_load = True
+                if self.cache_days > 0:
+                    url = self._image_url(image)
+                    memo = self._url_md5_get(url) if url else ""
+                    if memo:
+                        # 所有阶段都命中缓存时连图片都不用下载
+                        need_load = not all(
+                            self._cache_get(self._make_cache_key(memo, (st or None), "command"))
+                            for st in stages
+                        )
+                if need_load:
+                    loaded = await self._load_image(image)
+                if len(stages) == 1:
+                    stage = stages[0]
+                    result = await self._do_search(
+                        image, only=(stage if stage else None), channel="command", _loaded=loaded
+                    )
+                    await self._send_command_result(event, result)
+                    return
+                fast_result = await self._do_search(image, only=stages[0], channel="command", _loaded=loaded)
+                fast_send = dict(fast_result)
+                fast_send["user_text"] = str(fast_send.get("user_text") or "") + "\n⏳ 其余引擎搜索中，结果稍后补发…"
+                await self._send_command_result(event, fast_send)
+                slow_result = await self._do_search(image, only=stages[1], channel="command", _loaded=loaded)
+                slow_llm = str(slow_result.get("llm_text") or "")
+                if "各引擎均未返回有效结果" not in slow_llm or "查询失败" in slow_llm:
+                    await self._send_command_result(event, slow_result)
+                else:
+                    logger.info("[image_search] 慢引擎无有效结果，发送简短收尾")
+                    await self._send_error_text(sid, "其余引擎未返回有效结果。")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.exception("[image_search] 命令搜索失败")
+            await self._send_error_text(sid, f"以图搜图失败了：{e}")
 
     @on.im_message(priority=Priority.HIGH)
     async def on_im_message(self, event: KiraMessageEvent, *_):
@@ -2310,11 +3275,9 @@ class ImageSearchPlugin(BasePlugin):
         sender = event.message.sender
         user_id = str(sender.user_id) if sender else ""
         if not self._is_allowed(user_id):
-            await self.ctx.message_processor.send_message_chain(
-                sid, MessageChain([Text("抱歉，你没有权限使用以图搜图。")])
-            )
             event.discard(force=True)
             event.stop()
+            self._spawn(self._send_error_text(sid, "抱歉，你没有权限使用以图搜图。"))
             return
 
         # 解析目标图片：本条消息自带/回复引用 → 最近图片缓存
@@ -2325,89 +3288,37 @@ class ImageSearchPlugin(BasePlugin):
         if image is None:
             image = self._recent_image(sid)
         if image is None:
-            await self.ctx.message_processor.send_message_chain(
-                sid, MessageChain([Text("没找到最近的图片，请把图和命令一起发，或回复图片消息使用。")])
-            )
             event.discard(force=True)
             event.stop()
+            self._spawn(self._send_error_text(sid, "没找到最近的图片，请把图和命令一起发，或回复图片消息使用。"))
             return
 
-        # 两段式发送：快速引擎结果先回（通常 <20s），千问图搜图（约10-30秒）随后补发，
-        # 兼顾速度与准确度。仅 /搜图（全引擎）且千问图搜图可用时启用。
-        qwen_deep = (
-            only is None
-            and self.enable_qwen and self.qwen_key and self.enable_qwen_image_search
-        )
-        fast_only = {"saucenao", "iqdb", "tracemoe", "gemini", "baidu", "serpapi", "yandex"} if qwen_deep else only
-        # qwen_deep 快速通道显式含 tracemoe 会绕过 tracemoe_in_image_search 配置
-        # （_do_search 里 only 非 None 即放行），按配置剔除；搜番命令的 {"tracemoe"} 分支不动
-        if qwen_deep and fast_only is not None and not self.tracemoe_in_image_search:
-            fast_only.discard("tracemoe")
-        # 千问深搜与快速搜索并行起跑（不再串行等快速结果），快速结果发送后直接 await 补发
-        qwen_task: asyncio.Task | None = None
-        if qwen_deep:
-            qwen_task = asyncio.create_task(self._do_search(image, only={"qwen"}, channel="command"))
-        try:
-            result = await self._do_search(image, only=fast_only, channel="command")
-            if qwen_deep:
-                result = dict(result)
-                result["user_text"] += "\n⏳ 千问图搜图深搜中（约10-30秒），结果稍后补发…"
-            await self._send_command_result(event, result)
-        except Exception as e:
-            if qwen_task is not None:
-                qwen_task.cancel()
-                # 回收被取消的深搜任务，避免 "Task exception was never retrieved"
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await qwen_task
-            logger.exception("[image_search] 命令搜索失败")
-            await self.ctx.message_processor.send_message_chain(
-                sid, MessageChain([Text(f"以图搜图失败了：{e}")])
-            )
-            event.discard(force=True)
-            event.stop()
-            return
-        if qwen_task is not None:
-            try:
-                qr = await qwen_task
-                qtext = qr.get("user_text", "")
-                if "查询失败" in qtext or "未启用" in qtext:
-                    logger.warning(f"[image_search] 千问深搜未获结果: {qtext[:100]}")
-                    await self.ctx.message_processor.send_message_chain(
-                        sid, MessageChain([Text("千问图搜图深搜超时或失败，以上快速引擎结果仅供参考。")])
-                    )
-                else:
-                    await self.ctx.message_processor.send_message_chain(sid, MessageChain([Text(qtext)]))
-            except Exception as e:
-                logger.warning(f"[image_search] 千问深搜异常: {type(e).__name__}: {e}")
+        # 立即释放消息处理管线（不占 ON_IM_MESSAGE 信号量），搜索/补发放后台任务
         event.discard(force=True)
         event.stop()
+        self._spawn(self._run_command_search(event, image, only))
 
     # ---------------- LLM 工具通道 ----------------
 
     async def _resolve_tool_image(self, event: KiraMessageBatchEvent, image_index: int, file_path: str):
         """按 file_path → 批量消息第 N 张 → 最近图片缓存 的顺序解析目标图片。"""
-        # 1) file_path 优先
         if file_path:
-            p = Path(file_path)
-            if not p.exists():
-                alt = Path(get_data_path()).parent / file_path
-                p = alt if alt.exists() else p
-            if p.is_file():
-                return Image(str(p)), ""
-            if p.exists():
-                return None, f"不是图片文件（路径是目录）: {file_path}"
-            return None, f"找不到图片文件: {file_path}"
+            p, err = self._resolve_safe_file_path(file_path)
+            if p is None:
+                return None, err
+            return Image(str(p)), ""
 
-        # 2) 批量消息里倒序找第 N 张
-        imgs: list[Image] = []
+        imgs = []
         for msg in event.messages or []:
             imgs.extend(self._images_in_chain(msg.chain))
-        idx = max(1, int(image_index or 1))
+        try:
+            idx = max(1, int(image_index or 1))
+        except (TypeError, ValueError):
+            idx = 1
         if len(imgs) >= idx:
             return imgs[-idx], ""
 
-        # 3) 最近图片缓存兜底
-        image = self._recent_image(event.sid)
+        image = self._recent_image(getattr(event, "sid", "") or "")
         if image is not None:
             return image, ""
         return None, "当前会话没有找到可搜索的图片，请让用户先发送图片。"
@@ -2415,7 +3326,7 @@ class ImageSearchPlugin(BasePlugin):
     @register.tool(
         name="search_image",
         description=(
-            "以图搜图：用 SauceNAO、DeepSeek、百度、Yandex、IQDB 等 9 个引擎搜索该图或相似图的网页，"
+            "以图搜图：用 SauceNAO、DeepSeek 智搜、DeepSeek 图搜、百度、Yandex、IQDB 等多个引擎搜索该图或相似图的网页，"
             "返回角色名、作品、画师、出处链接等真实标注，比图片 caption 准确。"
             "用户问图片里是谁/什么角色/原图/画师/来源时必须调用；番剧截图问第几集改用 search_anime。"
             "即使 caption 看起来确定也要调用（caption 可能编错角色名）。"
@@ -2498,22 +3409,42 @@ class ImageSearchPlugin(BasePlugin):
     async def inject(self, event, req: LLMRequest, tag_set, *_):
         if not self.enabled:
             return
+        available = set()
+        known = False
+        ts = getattr(req, "tool_set", None)
+        if ts is not None:
+            known = True
+            try:
+                available = {getattr(t, "name", "") for t in (ts.tools or [])}
+            except Exception:
+                available = set()
+        elif getattr(req, "tools", None) is not None:
+            known = True
+            for t in req.tools or []:
+                try:
+                    available.add(t["function"]["name"])
+                except Exception:
+                    pass
         hints = []
-        if self.enable_tool:
+        if self.enable_tool and (not known or "search_image" in available):
             hints.append(
                 "图片身份/出处类问题（谁、什么角色、哪部番、原图、画师、来源）必须调用 search_image 以图搜图，"
                 "不要只信图片 caption——caption 可能认错角色。画面内容类问题不必调用。"
             )
-        if self.enable_tool_anime:
+        if self.enable_tool_anime and (not known or "search_anime" in available):
             hints.append("动画截图问出处/第几集时调用 search_anime。")
-        if not hints:
+        if not hints or not getattr(req, "system_prompt", None):
             return
         hint = "\n" + "\n".join(hints)
         for p in req.system_prompt:
-            if p.name == "tools":
-                p.content += hint
+            if getattr(p, "name", None) == "tools":
+                if hint not in (getattr(p, "content", "") or ""):
+                    p.content = (getattr(p, "content", "") or "") + hint
+                if hasattr(p, "persist"):
+                    p.persist = False
                 return
-        # 找不到 tools 段时兜底追加到最后一个 system_prompt，避免静默丢弃
-        if req.system_prompt:
-            req.system_prompt[-1].content += hint
-
+        p = req.system_prompt[-1]
+        if hint not in (getattr(p, "content", "") or ""):
+            p.content = (getattr(p, "content", "") or "") + hint
+        if hasattr(p, "persist"):
+            p.persist = False

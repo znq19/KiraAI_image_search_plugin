@@ -38,6 +38,18 @@
         "name": "相似度阈值（%）",
         "default": 40,
         "hint": "低于该相似度（0-100）的结果视为噪声不显示"
+      },
+      "fast_engines_first": {
+        "type": "switch",
+        "name": "快引擎命中后跳过慢引擎（工具通道）",
+        "default": false,
+        "hint": "默认关：所有已启用引擎都跑，不丢来源；开启后工具通道在 DeepSeek 图搜 score≥2.0 / SauceNAO≥60% / trace.moe≥90% 时跳过 Yandex、千问、IQDB 等慢引擎"
+      },
+      "tool_search_budget": {
+        "type": "integer",
+        "name": "工具通道总预算（秒）",
+        "default": 45,
+        "hint": "工具调用总时限（含取图与所有引擎）；会自动钳到框架 tool_call_timeout - 5 秒内，默认 45 秒"
       }
     }
   },
@@ -62,14 +74,14 @@
   },
   "section_deepseek": {
     "type": "section",
-    "name": "DeepSeek 图搜（官方 API，★推荐）",
+    "name": "DeepSeek 智搜 / 图搜（官方 API，★推荐）",
     "collapsed": false,
     "fields": {
       "enable_deepseek": {
         "type": "switch",
-        "name": "启用 DeepSeek 图搜",
+        "name": "启用 DeepSeek 智搜（web_search）",
         "default": true,
-        "hint": "推荐：速度快。计费 = token 费 + 图搜次数费（$0.75/千次，约 0.005 元/次），无包月、无最低消费；单次表情包识别约 0.01–0.03 元（低峰）。对二创表情包/梗图效果好，回答带引用"
+        "hint": "DeepSeek 智搜：deepseek-flash 视觉 + deepseek_web_search 服务端联网搜索，模型自主搜索后成文并带引用；服务端搜索免费，只计 token。与 DeepSeek 图搜（Search API）并行互补，默认开启"
       },
       "deepseek_key": {
         "type": "sensitive",
@@ -81,7 +93,7 @@
         "type": "string",
         "name": "模型 ID",
         "default": "deepseek-flash",
-        "hint": "官方填 deepseek-flash；第三方 OpenAI 兼容端点填对方的模型 ID（如 opencode zen 的 deepseek-v4.1-flash）。旧名 deepseek-v4-flash-vision-exp 仍可用"
+        "hint": "官方填 deepseek-flash；第三方 OpenAI 兼容端点填对方的模型 ID（如 opencode zen 的 deepseek-v4.1-flash）。兼容模型名 deepseek-v4-flash-vision-exp 仍可用"
       },
       "deepseek_base_url": {
         "type": "string",
@@ -103,21 +115,53 @@
       },
       "deepseek_timeout": {
         "type": "integer",
-        "name": "DeepSeek 图搜时限（秒）",
+        "name": "DeepSeek 智搜时限（秒）",
         "default": 60,
-        "hint": "含联网图搜的耗时；工具通道自动钳到 50 秒"
+        "hint": "含服务端联网搜索的耗时；工具通道自动钳到 50 秒"
       },
       "deepseek_in_tool": {
         "type": "switch",
-        "name": "LLM 工具通道也跑 DeepSeek",
+        "name": "LLM 工具通道也跑 DeepSeek 智搜",
         "default": true,
-        "hint": "默认开：填了 Key 才生效；开启后 LLM 工具通道也会图搜（每次产生 token + 图搜费）"
+        "hint": "默认开：填了 Key 才生效；开启后 LLM 工具通道也会跑 DeepSeek 智搜（只计模型 token，服务端搜索免费）"
       },
       "deepseek_require_search": {
         "type": "switch",
         "name": "必须联网图搜才采纳",
         "default": false,
-        "hint": "默认关：没触发图搜也保留结果，并在下方标注「未使用在线搜图，可能不准确，仅供参考」；开启后未触发图搜会直接丢弃（会浪费已经花掉的 token）"
+        "hint": "仅作用于 DeepSeek 智搜：默认关，未触发服务端图搜也保留结果并标注「未使用在线搜图，仅供参考」；开启后未触发图搜直接丢弃（会浪费已花 token）。DeepSeek 图搜（Search API）始终是真实搜索"
+      },
+      "deepseek_search_enabled": {
+        "type": "switch",
+        "name": "启用 DeepSeek 图搜（Search API）",
+        "default": true,
+        "hint": "Search API：POST /v1/tools/search type=image_to_image，返回真实网页来源（title/url/score/snippet/摘要）；每 1000 次成功且有结果的请求 5 元（0.005 元/次），失败/空结果不计费；与 DeepSeek 智搜并行互补，不做无搜索解读"
+      },
+      "deepseek_search_base_url": {
+        "type": "string",
+        "name": "DeepSeek 图搜 Base URL",
+        "default": "https://api.deepseek.com",
+        "hint": "Search API 专用（自动补 /v1/tools/search）；第三方 chat 端点通常不支持此接口，可关闭本引擎"
+      },
+      "deepseek_search_top_n": {
+        "type": "integer",
+        "name": "DeepSeek 图搜展示条数",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 10,
+        "hint": "展示给主 LLM 的条数（1–10）；实际请求 count 自动放大到 max(10, top_n*2)（同价多取候选），只影响输出长度/Token"
+      },
+      "deepseek_search_timeout": {
+        "type": "integer",
+        "name": "DeepSeek 图搜时限（秒）",
+        "default": 20,
+        "hint": "Search API 总预算（含 1 次错误重试）；工具通道还会受总预算约束"
+      },
+      "deepseek_search_in_tool": {
+        "type": "switch",
+        "name": "LLM 工具通道也跑 DeepSeek 图搜",
+        "default": true,
+        "hint": "默认开：1 秒级返回结构化来源；每次 0.005 元（成功且有结果才计费）"
       }
     }
   },
@@ -180,6 +224,12 @@
         "name": "启用百度识图",
         "default": true,
         "hint": "免 key 免人机验证；中文互联网相似图来源（抖音/微博/B站等），表情包场景有效"
+      },
+      "baidu_fetch_titles": {
+        "type": "switch",
+        "name": "抓取百度相似图页面标题",
+        "default": true,
+        "hint": "百度 simipic 接口本身不返回标题/摘要；开启后并发抓取 fromUrl 的来源页 <title>（3 秒超时、最多 5 条、过滤通用错误页），抓不到只显示 URL；same 卡片本身仍直接显示标题+摘要"
       }
     }
   },
@@ -358,6 +408,12 @@
         "name": "命令白名单",
         "default": [],
         "hint": "只有列表中的用户 ID 可以使用命令直达，留空表示所有人可用"
+      },
+      "forward_timeout_fallback": {
+        "type": "switch",
+        "name": "转发超时后纯文本兜底",
+        "default": true,
+        "hint": "合并转发超时（可能已送达）后不再重试卡片，但会发一次纯文本兜底；默认开（不吞消息）。关闭后超时不再补发，重复风险更低"
       }
     }
   },
