@@ -733,7 +733,7 @@ class ImageSearchPlugin(BasePlugin):
             img = PILImage.open(io.BytesIO(img_bytes))
             w, h = img.size
             longest = max(w, h)
-            supported = mime in ("image/jpeg", "image/png", "image/webp", "image/gif")
+            supported = mime in ("image/jpeg", "image/png")
             need = (longest > 1024) or (len(img_bytes) > 2 * 1024 * 1024) or (not supported)
             if not need:
                 return {"bytes": img_bytes, "mime": mime, "changed": False}
