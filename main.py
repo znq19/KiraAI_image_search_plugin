@@ -3187,7 +3187,17 @@ class ImageSearchPlugin(BasePlugin):
             async with self._bg_sem:
                 stages = self._command_stages(only)
                 loaded = None
-                if self.cache_days <= 0 or not self._url_md5_get(self._image_url(image)):
+                need_load = True
+                if self.cache_days > 0:
+                    url = self._image_url(image)
+                    memo = self._url_md5_get(url) if url else ""
+                    if memo:
+                        # 所有阶段都命中缓存时连图片都不用下载
+                        need_load = not all(
+                            self._cache_get(self._make_cache_key(memo, (st or None), "command"))
+                            for st in stages
+                        )
+                if need_load:
                     loaded = await self._load_image(image)
                 if len(stages) == 1:
                     stage = stages[0]
