@@ -427,6 +427,9 @@ class ImageSearchPlugin(BasePlugin):
                         bad += 1
                         continue
                     valid[key] = entry
+                if len(valid) > _CACHE_MAX:
+                    items = sorted(valid.items(), key=lambda kv: kv[1].get("ts", 0))
+                    valid = dict(items[-_CACHE_MAX:])
                 self._cache = valid
                 if bad:
                     logger.warning(f"[image_search] 缓存中有 {bad} 条旧版/损坏条目，已忽略")
@@ -1902,6 +1905,7 @@ class ImageSearchPlugin(BasePlugin):
             candidates.append(Path.cwd() / raw)
             candidates.append(root / raw)
         seen = set()
+        last_err = ""
         for c in candidates:
             try:
                 if not c.exists() or not c.is_file():
@@ -1912,19 +1916,23 @@ class ImageSearchPlugin(BasePlugin):
                 seen.add(rc)
                 st = rc.stat()
                 if not stat.S_ISREG(st.st_mode):
-                    return None, "不是普通文件"
+                    last_err = "不是普通文件"
+                    continue
                 if st.st_size <= 0:
-                    return None, "图片文件为空"
+                    last_err = "图片文件为空"
+                    continue
                 if st.st_size > _MAX_IMAGE_BYTES:
-                    return None, f"图片文件过大（>{_MAX_IMAGE_BYTES // (1024 * 1024)}MB）"
+                    last_err = f"图片文件过大（>{_MAX_IMAGE_BYTES // (1024 * 1024)}MB）"
+                    continue
                 with open(rc, "rb") as f:
                     head = f.read(32)
                 if not _sniff_image_mime(head):
-                    return None, "文件不是支持的图片格式（JPEG/PNG/GIF/WebP/BMP）"
+                    last_err = "文件不是支持的图片格式（JPEG/PNG/GIF/WebP/BMP）"
+                    continue
                 return rc, ""
             except Exception:
                 continue
-        return None, f"找不到图片文件或不是支持的图片: {file_path}"
+        return None, last_err or f"找不到图片文件或不是支持的图片: {file_path}"
 
     async def _download_image_direct(self, url: str) -> bytes:
         if not str(url or "").startswith(("http://", "https://")):
@@ -2725,8 +2733,8 @@ class ImageSearchPlugin(BasePlugin):
                     if r.get("url"):
                         line += f" {r['url']}"
                     lines.append(line)
-                    if i <= 2 and r.get("snippet"):
-                        lines.append("   摘要: " + _truncate_text(r.get("snippet"), 140))
+                    if i <= 2 and (r.get("snippet") or r.get("summary")):
+                        lines.append("   摘要: " + _truncate_text(r.get("snippet") or r.get("summary"), 140))
             else:
                 lines.append("[DeepSeek 图搜] 无结果")
         elif isinstance(ssr, Exception):
@@ -2968,8 +2976,8 @@ class ImageSearchPlugin(BasePlugin):
                     lines.append(seg)
                     if r.get("url"):
                         lines.append(f"  {r['url']}")
-                    if i <= 2 and r.get("snippet"):
-                        lines.append(f"  摘要: {_truncate_text(r.get('snippet'), 120)}")
+                    if i <= 2 and (r.get("snippet") or r.get("summary")):
+                        lines.append(f"  摘要: {_truncate_text(r.get('snippet') or r.get('summary'), 120)}")
             else:
                 lines.append("【DeepSeek 图搜】无结果")
         elif isinstance(ssr, Exception):
@@ -3113,11 +3121,13 @@ class ImageSearchPlugin(BasePlugin):
 
     def _recent_image(self, sid: str):
         now = time.time()
-        lst = [(t, img) for t, img in self._recent.get(sid, []) if now - t < _RECENT_TTL]
-        if lst:
-            self._recent[sid] = lst
-        else:
-            self._recent.pop(sid, None)
+        for k in list(self._recent.keys()):
+            lst_k = [(t, img) for t, img in self._recent.get(k, []) if now - t < _RECENT_TTL]
+            if lst_k:
+                self._recent[k] = lst_k
+            else:
+                self._recent.pop(k, None)
+        lst = self._recent.get(sid, [])
         return lst[-1][1] if lst else None
 
     # ---------------- 命令直达通道（0 token） ----------------
